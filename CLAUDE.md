@@ -23,6 +23,7 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - `request.blood`: `Request`, `Turn`, `Part`, `Tool`, and their JSON. Pure.
 - `message.blood`: `Message`, `Received`, `Block`, and how they are read. Pure.
 - `client.blood`: `Claude`, `create`, and the only code that touches `http.Client`.
+- `retry.blood`: `Retry` and `Deadline`. `Retry.wait_ms` decides whether and how long to wait, and is pure.
 - `error.blood`: `Error` and `Failure`.
 - `docs/wire.md`: headers, errors, retries and the 2026-10-21 rules, with their sources.
 
@@ -50,5 +51,8 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - A text function that can find nothing fails instead of returning the input: `s.strip_suffix("/") ?? s`.
 - The last arm of a `catch` can print the error (`"$error"`) only if the arms before it leave exactly one error type.
 - A package fetched from Git has to be granted every capability in its `needs`, called or not. `from_env` needs `.Env`, and `blood check` in this workspace does not show it when that is missing.
+- `?` on an `Option` in a test is refused, since a test returns none: use `is .Some(..)`.
+- What a `for` lends can't go into a list of tuples that is moved on: `("retry-after", text.clone())`.
+- `http` reads a timeout of 0 as "no limit", so time left is rounded up and 0 is handled before the request.
 - `blood lint` without names also reports on the `http` package. `just lint` names our files.
 

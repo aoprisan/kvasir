@@ -10,6 +10,8 @@ pub enum Error {
     /// No answer arrived.
     Network { why: str }
     TimedOut
+    /// The task that was waiting for the answer was cancelled.
+    Cancelled
     /// The server answered with something that isn't a message.
     Garbled { why: str }
 }
@@ -41,7 +43,7 @@ pub fn Error.is_temporary(error: Error) -> bool {
             }
         },
         .Network { .. } | .TimedOut => true,
-        .Setup { .. } | .Garbled { .. } => false,
+        .Setup { .. } | .Garbled { .. } | .Cancelled => false,
     }
 }
 

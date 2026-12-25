@@ -1,4 +1,4 @@
-/// One request and its answer. The only file that touches the network, and only through `http.Client`.
+/// Requests and their answers. The only file that touches the network, and only through `http.Client`.
 namespace kvasir
 
 pub const BASE_URL: str = "https://api.anthropic.com"
@@ -14,6 +14,7 @@ pub struct Claude {
     pub betas: Vec<str> = []
     /// For one attempt.
     pub timeout_ms: u64 = 600_000
+    pub retry: Retry = Retry {}
 }
 
 pub fn Claude.new(key: str) -> Claude { Claude { key: std.Redacted.new(key.trim().clone()) } }
@@ -27,13 +28,37 @@ pub fn Claude.from_env() -> Claude needs { std.sys.Env } fails { Error } {
     claude
 }
 
-/// Sends the conversation once and waits for the whole answer. It doesn't retry yet (PLAN.md, milestone 1).
-pub fn Claude.create(claude: Claude, request: Request) -> Message needs { http.Client } fails { Error } {
-    let resp = claude.post("/v1/messages", request.to_json())?
+/// Sends the conversation and waits for the whole answer. Tries again after an error that can pass, as
+/// `claude.retry` says.
+pub fn Claude.create(claude: Claude, request: Request) -> Message needs { http.Client, std.sys.Clock } fails { Error } {
+    claude.create_by(request, Deadline.none())?
+}
+
+/// `create` that is over by `deadline`: `claude.create_by(request, kvasir.Deadline.within(30_000))`.
+///
+/// It fails with `TimedOut` if the time runs out during a try, and with the last error if there is no time
+/// left for another one.
+pub fn Claude.create_by(claude: Claude, request: Request, deadline: Deadline) -> Message needs { http.Client, std.sys.Clock } fails { Error } {
+    let body = request.to_json()
+    let retries: u32 = 0
+    loop {
+        match try claude.create_once(body, deadline) {
+            .Ok(message) => return message,
+            .Err(error) => {
+                let .Some(wait) = claude.retry.wait_ms(error, retries, deadline.left_ms()) else { fail error }
+                std.sys.Clock.sleep(std.time.nanos(std.u64.saturating_mul(wait, 1_000_000)))
+                retries += 1
+            },
+        }
+    }
+}
+
+priv fn Claude.create_once(claude: Claude, body: str, deadline: Deadline) -> Message needs { http.Client, std.sys.Clock } fails { Error } {
+    let resp = claude.post("/v1/messages", body, deadline)?
     let id = header(resp, "request-id")
-    let body = std.text.from_utf8_lossy(resp.bytes())
-    if resp.is_ok() { return read_message(body, id)? }
-    let failure = read_failure(resp.status, body)
+    let answer = std.text.from_utf8_lossy(resp.bytes())
+    if resp.is_ok() { return read_message(answer, id)? }
+    let failure = read_failure(resp.status, answer)
     if id is .Some(_) { failure.request_id = id }
     failure.wait_ms = wait_hint(header(resp, "retry-after"))
     failure.should_retry = match header(resp, "x-should-retry") {
@@ -44,13 +69,17 @@ pub fn Claude.create(claude: Claude, request: Request) -> Message needs { http.C
     fail .Api { failure }
 }
 
-priv fn Claude.post(claude: Claude, path: str, body: str) -> http.ClientResponse needs { http.Client } fails { Error } {
+priv fn Claude.post(claude: Claude, path: str, body: str, deadline: Deadline) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Error } {
     if claude.key.expose().is_empty() { fail .Setup { why: "the API key is empty" } }
+    let left = deadline.left_ms()
+    if left == .Some(0) { fail .TimedOut }
+    let limit = capped(claude.timeout_ms, left)
     let timeout = http.ClientTimeout.default()
+    timeout.connect_ms = capped(timeout.connect_ms, left)
     // Without streaming nothing arrives until the answer is finished.
-    timeout.total_ms = claude.timeout_ms
-    timeout.headers_ms = claude.timeout_ms
-    timeout.idle_ms = claude.timeout_ms
+    timeout.total_ms = limit
+    timeout.headers_ms = limit
+    timeout.idle_ms = limit
     let base = claude.base_url.strip_suffix("/") ?? claude.base_url
     let req = try {
         let req = http.ClientRequest.post("$base$path")
@@ -63,18 +92,31 @@ priv fn Claude.post(claude: Claude, path: str, body: str) -> http.ClientResponse
     } catch { _ => fail .Setup { why: "the API key or a header has a character that isn't allowed" } }
     try { http.Client.execute(req)? } catch {
         http.ClientError.Request { kind: .Timeout { .. }, .. } => fail .TimedOut,
-        http.ClientError.Request { kind, .. } => fail .Network { why: "$kind" },
-        http.ClientError.Response { kind, .. } => fail .Network { why: "the response broke off: $kind" },
+        http.ClientError.Request { kind: .Cancelled, .. } => fail .Cancelled,
+        http.ClientError.Request { kind, .. } => {
+            // These come out the same every time, so they must not look like a lost connection.
+            if kind is .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure { fail .Setup { why: "$kind" } }
+            fail .Network { why: "$kind" }
+        },
+        // An answer arrived, but not one we can read: too large, or badly encoded.
+        http.ClientError.Response { kind, .. } => fail .Garbled { why: "$kind" },
     }
+}
+
+/// The shorter of a timeout and the time left. A timeout of 0 means "no limit" to `http`.
+priv fn capped(timeout_ms: u64, left_ms: Option<u64>) -> u64 {
+    let .Some(left) = left_ms else { return timeout_ms }
+    if timeout_ms == 0 { left } else { std.num.min(timeout_ms, left) }
 }
 
 priv fn header(resp: http.ClientResponse, name: str) -> Option<str> {
     match resp.header(name) { .Some(value) => .Some(value.clone()), .None => .None }
 }
 
-/// `retry-after`, in seconds and possibly with a fraction. Capped at a day.
+/// `retry-after`, in seconds and possibly with a fraction. More than a day counts as a day.
 priv fn wait_hint(value: Option<str>) -> Option<u64> {
     let .Some(text) = value else { return .None }
     let seconds = try { std.num.parse_f64(text.trim())? } catch { std.Malformed { .. } => return .None }
-    if seconds >= 0.0 && seconds <= 86_400.0 { .Some((seconds * 1_000.0).to_u64()) } else { .None }
+    if seconds >= 86_400.0 { return .Some(86_400_000) }
+    if seconds >= 0.0 { .Some((seconds * 1_000.0).to_u64()) } else { .None }
 }

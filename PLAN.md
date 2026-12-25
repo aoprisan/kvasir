@@ -1,8 +1,8 @@
 # Plan
 
-The seed sends a conversation and reads the answer, without retries or streaming. It has not been run against the real API.
+So far it sends a conversation and reads the answer, with retries and deadlines but without streaming. It has not been run against the real API.
 
-1. **Retries and deadlines.** `docs/wire.md`: 2 retries, 0.5 s doubling to 8 s, `retry-after`, `x-should-retry`, and a deadline over the whole call that also cuts the waiting. The arithmetic is a pure function. Test it with a simulated clock.
+1. **Retries and deadlines.** Done, except for the run against the real API: ADR 0002. `docs/wire.md`: 2 retries, 0.5 s doubling to 8 s, `retry-after`, `x-should-retry`, and a deadline over the whole call that also cuts the waiting. The arithmetic is a pure function. Test it with a simulated clock.
    Then, after asking, run `just example` once against the real API with a small model.
 2. **Streaming.** Events in, `Message` out. `http.HttpStream` reads the body and `http.SseParser` splits it. The reader is pure: bytes in, events out, cut anywhere. The finished message must be as good for `reply` as one from `create`, so decide first how `raw` is put together from deltas (ADR). A stream that ends without `message_stop` is an error.
    Test: every fixture cut at every byte gives the same message.

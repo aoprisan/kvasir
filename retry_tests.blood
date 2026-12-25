@@ -1,0 +1,186 @@
+namespace kvasir
+
+// The arithmetic, without a clock.
+
+priv fn failed(status: u16, wait_ms: Option<u64>) -> Error {
+    .Api { failure: Failure { status: .Some(status), kind: "x", message: "", request_id: .None, wait_ms } }
+}
+
+test "waits double from half a second and stop growing at the cap" {
+    let retry = Retry { max: 100 }
+    for (retries, wait) in [(0u32, 500u64), (1, 1_000), (2, 2_000), (3, 4_000), (4, 8_000), (5, 8_000), (99, 8_000)] {
+        assert retry.wait_ms(failed(529, .None), retries, .None) == .Some(wait)
+    }
+    assert Retry { first_ms: 9_000 }.wait_ms(.TimedOut, 0, .None) == .Some(8_000)
+    assert Retry { max: 100, first_ms: 0 }.wait_ms(.TimedOut, 50, .None) == .Some(0)
+    assert Retry { max: 100, cap_ms: std.u64.MAX }.wait_ms(.TimedOut, 99, .None) == .Some(std.u64.MAX)
+}
+
+test "the server's own wait goes before ours, also above the cap" {
+    for wait in [0u64, 1_500, 60_000] {
+        assert Retry {}.wait_ms(failed(429, .Some(wait)), 1, .None) == .Some(wait)
+    }
+}
+
+test "it gives up after `max` retries, and at once on an error that can't pass" {
+    assert Retry {}.wait_ms(.TimedOut, 1, .None) == .Some(1_000)
+    assert Retry {}.wait_ms(.TimedOut, 2, .None) == .None
+    assert Retry { max: 0 }.wait_ms(.TimedOut, 0, .None) == .None
+    assert Retry {}.wait_ms(failed(400, .Some(1)), 0, .None) == .None
+    assert Retry {}.wait_ms(.Garbled { why: "" }, 0, .None) == .None
+    assert Retry {}.wait_ms(.Cancelled, 0, .None) == .None
+}
+
+test "it gives up if the wait would use up the time left" {
+    assert Retry {}.wait_ms(.TimedOut, 0, .Some(501)) == .Some(500)
+    assert Retry {}.wait_ms(.TimedOut, 0, .Some(500)) == .None
+    assert Retry {}.wait_ms(failed(429, .Some(0)), 0, .Some(0)) == .None
+}
+
+test "the time left is rounded up, and stays at 0 once it is over" {
+    provide { std.sys.Clock.Test } {
+        assert Deadline.none().left_ms() == .None
+        let deadline = Deadline.within(10)
+        assert deadline.left_ms() == .Some(10)
+        std.sys.Clock.sleep(std.time.nanos(9_000_001))
+        assert deadline.left_ms() == .Some(1)
+        std.sys.Clock.sleep(std.time.millis(5))
+        assert deadline.left_ms() == .Some(0)
+        assert Deadline.within(std.u64.MAX).left_ms() is .Some(_)
+    }
+}
+
+// Whole calls. `Script` answers with one reply after the other and the clock is simulated, so nothing
+// waits for real.
+
+priv const DONE: str = r#"{"id":"msg_1","model":"m","content":[],"stop_reason":"end_turn","usage":{}}"#
+
+/// A reply, and how long it takes to arrive.
+priv struct Step { takes_ms: u64 = 0, reply: http.StubReply }
+
+priv fn status(status: u16, headers: Vec<(str, str)>) -> Step {
+    let all = http.ClientHeaders.new()
+    for (name, value) in headers { all.set(name, value) ?? () }
+    Step { reply: .Ok { status, headers: all, body: std.bytes.of_str(if status == 200 { DONE } else { "" }) } }
+}
+
+priv fn broken(kind: http.RequestError) -> Step { Step { reply: .Err { kind: kind.clone() } } }
+
+priv layer Script(move steps: Vec<Step>): http.Client needs { http.Client, http.ClientStubCtrl, std.sys.Clock.TestControl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let step = steps[http.ClientStubCtrl.request_count()]
+        // As the real client does: when the timeout is reached, the answer is not waited for.
+        let limit = req.timeout.total_ms
+        let late = step.takes_ms >= limit
+        std.sys.Clock.Test.advance(std.time.millis((if late { limit } else { step.takes_ms }).to_i64()))
+        let reply: http.StubReply = if late { .Err { kind: .Timeout { phase: .Total } } } else { step.reply.clone() }
+        http.ClientStubCtrl.set_default_reply(.Some(reply))
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+/// What came of a call: the result, how many requests were sent, how much time went by, and the timeout
+/// of the last request.
+priv struct Outcome { result: Result<Message, Error>, sent: u64, ms: u64, timeout_ms: u64 }
+
+priv fn play(move steps: Vec<Step>, deadline_ms: Option<u64>) -> Outcome {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script(move steps) } {
+        let request = Request.new("m", 1)
+        request.user("Hi")
+        let claude = Claude.new("test-key")
+        let deadline = match deadline_ms { .Some(ms) => Deadline.within(ms), .None => Deadline.none() }
+        let result = try claude.create_by(request, deadline)
+        let sent = http.ClientStubCtrl.requests()
+        for req in sent { assert req.body == sent[0].body }
+        Outcome {
+            result, sent: sent.len(), ms: std.sys.Clock.Test.reading() / 1_000_000,
+            timeout_ms: if sent.is_empty() { 0 } else { sent[sent.len() - 1].timeout.total_ms },
+        }
+    }
+}
+
+test "errors that can pass are retried until an answer comes" {
+    let outcome = play([status(529, []), broken(.Transport { detail: "reset" }), status(200, [])], .None)
+    assert outcome.result.is_ok()
+    assert outcome.sent == 3
+    assert outcome.ms == 1_500
+    assert outcome.timeout_ms == 600_000
+}
+
+test "after two retries the last error is reported" {
+    let outcome = play([status(500, []), status(500, []), status(529, []), status(200, [])], .None)
+    let .Err(.Api { failure }) = outcome.result else { return assert false }
+    assert failure.status == .Some(529)
+    assert outcome.sent == 3
+}
+
+test "headers of the server decide whether and when" {
+    let waited = play([status(429, [("retry-after", "2.5")]), status(200, [])], .None)
+    assert waited.result.is_ok()
+    assert waited.ms == 2_500
+    assert play([status(529, [("x-should-retry", "false")]), status(200, [])], .None).sent == 1
+    assert play([status(400, [("x-should-retry", "true")]), status(200, [])], .None).sent == 2
+}
+
+test "a `retry-after` that is no number of seconds is ignored, and a huge one is not taken for a missing one" {
+    for text in ["soon", "-1", "nan", "Wed, 21 Oct 2026 07:28:00 GMT"] {
+        assert play([status(529, [("retry-after", text.clone())]), status(200, [])], .None).ms == 500
+    }
+    // More than a day counts as a day.
+    assert play([status(429, [("retry-after", "1000000")]), status(200, [])], .None).ms == 86_400_000
+    let outcome = play([status(429, [("retry-after", "1000000")]), status(200, [])], .Some(60_000))
+    assert outcome.sent == 1
+    assert outcome.ms == 0
+}
+
+test "errors that can't pass are not retried" {
+    assert play([status(400, []), status(200, [])], .None).sent == 1
+    for kind in [
+        http.RequestError.InvalidUrl { detail: "x" }, http.RequestError.Insecure,
+    ] {
+        let outcome = play([broken(kind), status(200, [])], .None)
+        assert outcome.sent == 1
+        assert outcome.result is .Err(.Setup { .. })
+    }
+    let cancelled = play([broken(.Cancelled), status(200, [])], .None)
+    assert cancelled.sent == 1
+    assert cancelled.result == .Err(.Cancelled)
+}
+
+test "the deadline cuts a slow answer short" {
+    let slow = Step { takes_ms: 60_000, ..status(200, []) }
+    let outcome = play([slow, status(200, [])], .Some(10_000))
+    assert outcome.result == .Err(.TimedOut)
+    assert outcome.sent == 1
+    assert outcome.ms == 10_000
+}
+
+test "the deadline covers all tries: a retry gets only what is left" {
+    let first = Step { takes_ms: 3_000, ..status(529, []) }
+    let outcome = play([first, Step { takes_ms: 60_000, ..status(200, []) }], .Some(10_000))
+    assert outcome.result == .Err(.TimedOut)
+    assert outcome.sent == 2
+    assert outcome.timeout_ms == 6_500
+    assert outcome.ms == 10_000
+}
+
+test "without time for the wait, the error is reported at once" {
+    let outcome = play([status(429, [("retry-after", "30")]), status(200, [])], .Some(10_000))
+    let .Err(.Api { failure }) = outcome.result else { return assert false }
+    assert failure.wait_ms == .Some(30_000)
+    assert outcome.sent == 1
+    assert outcome.ms == 0
+}
+
+test "after the deadline nothing is sent" {
+    let outcome = play([status(200, [])], .Some(0))
+    assert outcome.result == .Err(.TimedOut)
+    assert outcome.sent == 0
+}

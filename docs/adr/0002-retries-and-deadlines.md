@@ -1,0 +1,20 @@
+# 2. Retries are ours, and a deadline is a point in time
+
+**Status:** accepted.
+
+**Context.** `http` has `execute_with_retry`, but it can't follow `docs/wire.md`: its list of statuses is fixed and lacks 409 and 529, it reads `retry-after` only as whole seconds and only for 429 and 503, and it doesn't know `x-should-retry`.
+
+**Decision.**
+
+- Our own loop in `Claude.create_by`. `Retry.wait_ms` does the arithmetic: error, retries so far and time left in, wait or "give up" out. It has no clock, so it is tested with plain values, and the loop with `std.sys.Clock.Test`.
+- `Deadline` holds a moment, not a length. The tool loop and streams can then share one over many requests.
+- `create` has no deadline, `create_by` takes one. Each try gets the shorter of `timeout_ms` and the time left.
+- If the wait would use up the time left, the last error is reported at once: it says more than "timed out", and `wait_ms` in it tells the caller when to come back.
+- What can't come out differently isn't retried. A bad URL or plain HTTP is `Setup`, an answer we can't read is `Garbled`, and `Cancelled` is new.
+
+**Consequences.**
+
+- `create` now also `needs { std.sys.Clock }`.
+- A try that timed out may still have been answered, and billed, on the server. We retry it anyway, as the Rust client does. `Retry { max: 0 }` turns that off.
+- Waits have no random part (`docs/wire.md` lists none), so many clients that fail together also come back together.
+- The server's `retry-after` is followed up to a day. Without a deadline, `create` can wait that long.
