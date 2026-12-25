@@ -22,6 +22,11 @@ test "the server's own wait goes before ours, also above the cap" {
     }
 }
 
+test "it gives up if the server asks for more than a minute" {
+    assert Retry {}.wait_ms(failed(429, .Some(60_001)), 0, .None) == .None
+    assert Retry { asked_cap_ms: 90_000 }.wait_ms(failed(429, .Some(60_001)), 0, .None) == .Some(60_001)
+}
+
 test "it gives up after `max` retries, and at once on an error that can't pass" {
     assert Retry {}.wait_ms(.TimedOut, 1, .None) == .Some(1_000)
     assert Retry {}.wait_ms(.TimedOut, 2, .None) == .None
@@ -133,9 +138,10 @@ test "a `retry-after` that is no number of seconds is ignored, and a huge one is
     for text in ["soon", "-1", "nan", "Wed, 21 Oct 2026 07:28:00 GMT"] {
         assert play([status(529, [("retry-after", text.clone())]), status(200, [])], .None).ms == 500
     }
+    let outcome = play([status(429, [("retry-after", "1000000")]), status(200, [])], .None)
     // More than a day counts as a day.
-    assert play([status(429, [("retry-after", "1000000")]), status(200, [])], .None).ms == 86_400_000
-    let outcome = play([status(429, [("retry-after", "1000000")]), status(200, [])], .Some(60_000))
+    let .Err(.Api { failure }) = outcome.result else { return assert false }
+    assert failure.wait_ms == .Some(86_400_000)
     assert outcome.sent == 1
     assert outcome.ms == 0
 }

@@ -31,6 +31,7 @@ Collected on 2026-12-25. **[docs]** is platform.claude.com, **[rs]** is the beha
 | Retried | lost connections, timeouts, 408, 409, 429, every 5xx (529 is "overloaded") |
 | `x-should-retry` | `true` or `false` wins over the status |
 | Wait | `retry-after` in seconds, maybe with a fraction; else 0.5 s, 1 s, 2 s, up to 8 s |
+| Limit (ours) | above 60 s the call gives up instead of waiting (ADR 0002) |
 | Streams | only opening one is retried, never after it is open |
 
 An error can also come as an event in an open stream. It has no status; `overloaded_error`, `api_error` and `rate_limit_error` are temporary.

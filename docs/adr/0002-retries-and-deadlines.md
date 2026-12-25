@@ -17,4 +17,4 @@
 - `create` now also `needs { std.sys.Clock }`.
 - A try that timed out may still have been answered, and billed, on the server. We retry it anyway, as the Rust client does. `Retry { max: 0 }` turns that off.
 - Waits have no random part (`docs/wire.md` lists none), so many clients that fail together also come back together.
-- The server's `retry-after` is followed up to a day. Without a deadline, `create` can wait that long.
+- The server's `retry-after` is followed up to 60 s (`Retry.asked_cap_ms`). If it asks for more, the error is reported at once with that wait in it, so `create` never blocks for hours. The Rust client has no such limit.
