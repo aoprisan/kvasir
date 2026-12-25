@@ -24,6 +24,7 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - `message.blood`: `Message`, `Received`, `Block`, and how they are read. Pure.
 - `client.blood`: `Claude`, `create`, and the only code that touches `http.Client`.
 - `retry.blood`: `Retry` and `Deadline`. `Retry.wait_ms` decides whether and how long to wait, and is pure.
+- `stream.blood`: `Event` and `Reader`, which turns bytes into events and a `Message`. Pure.
 - `error.blood`: `Error` and `Failure`.
 - `docs/wire.md`: headers, errors, retries and the 2026-10-21 rules, with their sources.
 
@@ -54,5 +55,10 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - `?` on an `Option` in a test is refused, since a test returns none: use `is .Some(..)`.
 - What a `for` lends can't go into a list of tuples that is moved on: `("retry-after", text.clone())`.
 - `http` reads a timeout of 0 as "no limit", so time left is rounded up and 0 is handled before the request.
+- A closure type can't name an error, only pass on `fails E`: `Event -> () fails E`. Don't declare `E` in `<..>`, or every call has to spell it out.
+- A `priv fn T.method` is seen only in its own file, a plain `priv fn` in the whole package.
+- `http.ClientFetch` buffers the whole body in `open`; `http.Client.Live` and `http.Client.Reactor` stream.
+- `http.SseParser` refuses a line over 1 MiB, so a single event can't be larger.
+- Two `blood build` at once in one workspace can fail with "source was superseded by a newer owner".
 - `blood lint` without names also reports on the `http` package. `just lint` names our files.
 

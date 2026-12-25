@@ -28,3 +28,7 @@ e2e:
 # The example against the real API; needs ANTHROPIC_API_KEY and costs a little
 example *args:
     blood run chat.main -- "$@"
+
+# An answer of the real API while it is written; needs ANTHROPIC_API_KEY and costs a little
+story *args:
+    blood run story.main -- "$@"

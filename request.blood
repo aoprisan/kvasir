@@ -68,6 +68,12 @@ pub fn Request.to_json(request: Request) -> str {
     out
 }
 
+/// The body of a request for a stream.
+pub fn Request.to_stream_json(request: Request) -> str {
+    let whole = request.to_json()
+    "${whole[0..whole.len() - 1]},\"stream\":true}"
+}
+
 priv fn turn_json(turn: Turn) -> str {
     match turn {
         .User { parts } => {

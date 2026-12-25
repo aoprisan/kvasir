@@ -24,6 +24,19 @@ Collected on 2026-12-25. **[docs]** is platform.claude.com, **[rs]** is the beha
 
 `{"type":"error","error":{"type":"overloaded_error","message":".."},"request_id":".."}`. The request id is also in the header `request-id`, which wins. Another body (from a proxy, say) is `http_error`.
 
+## Streams [docs]
+
+From `build-with-claude/streaming`, read on 2026-12-25. `"stream": true` in the body gives server-sent events, with the kind in `type`:
+
+`message_start`, then for each block `content_block_start`, any number of `content_block_delta` and `content_block_stop`, then one or more `message_delta`, then `message_stop`. `ping`, `error` and kinds we don't know can come at any point.
+
+- `index` is the place of the block in the final `content`.
+- Deltas: `text_delta` (`text`), `thinking_delta` (`thinking`, may be empty), `signature_delta` (`signature`), `input_json_delta` (`partial_json`). `citations_delta` (`citation`) is only in [rs].
+- `redacted_thinking`, results of server tools and `fallback` arrive whole in the start.
+- `usage` in `message_delta` is a total, not an addition.
+- The call of a strict tool can stay open, without a `content_block_stop`. **Run tools only if the stop reason is `tool_use`.**
+- Resumable messages (beta): a `content_block_stop` with `incomplete: true` is not part of the message.
+
 ## Retries [rs]
 
 | | |

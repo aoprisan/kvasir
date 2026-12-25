@@ -34,6 +34,14 @@ pub struct Usage {
     pub cache_read_input_tokens: Option<u64> = .None
 }
 
+/// Takes over the counts that `from` has. Those at the end of a stream are totals, not additions.
+priv fn take_counts(mut usage: Usage, from: std.json.Cursor) fails { std.json.Bad } {
+    usage.input_tokens = from.opt_u64("input_tokens")? ?? usage.input_tokens
+    usage.output_tokens = from.opt_u64("output_tokens")? ?? usage.output_tokens
+    if from.opt_u64("cache_creation_input_tokens")? is .Some(n) { usage.cache_creation_input_tokens = .Some(n) }
+    if from.opt_u64("cache_read_input_tokens")? is .Some(n) { usage.cache_read_input_tokens = .Some(n) }
+}
+
 @derive(Eq, Show)
 pub struct Message {
     pub id: str
@@ -43,6 +51,10 @@ pub struct Message {
     pub usage: Usage
     /// Quote it when you report a problem to Anthropic.
     pub request_id: Option<str>
+    /// Pieces of a stream that could not become part of `content`, as JSON or cut-off JSON: tool input that
+    /// was cut off, blocks that never ended, and kinds of delta newer than this package. If it isn't empty,
+    /// `Request.reply` sends an answer with something missing. Always empty after `create`.
+    pub dropped: Vec<str> = []
 }
 
 /// All the text, without what is between the text blocks.

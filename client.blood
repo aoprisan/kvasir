@@ -44,44 +44,102 @@ pub fn Claude.create_by(claude: Claude, request: Request, deadline: Deadline) ->
     loop {
         match try claude.create_once(body, deadline) {
             .Ok(message) => return message,
-            .Err(error) => {
-                let .Some(wait) = claude.retry.wait_ms(error, retries, deadline.left_ms()) else { fail error }
-                std.sys.Clock.sleep(std.time.nanos(std.u64.saturating_mul(wait, 1_000_000)))
-                retries += 1
-            },
+            .Err(error) => claude.pause(error, retries, deadline)?,
         }
+        retries += 1
     }
+}
+
+/// `create` that calls `on_event` while Claude writes, and then returns the same `Message`:
+///
+///     let message = claude.stream(request) { event => if event is .Text { text } { show(text)? } }?
+///
+/// Only the start is tried again, never a stream that has begun. To stop early, fail in `on_event`. An
+/// answer can still turn into a refusal after some text: check `message.is_refusal()` at the end.
+///
+/// The program has to provide `http.Client.Live` or `http.Client.Reactor`. With `http.ClientFetch` it
+/// works too, but every event comes at the end.
+pub fn Claude.stream(claude: Claude, request: Request, on_event: Event -> () fails E) -> Message needs { http.Client, std.sys.Clock } fails { Error, E } {
+    claude.stream_by(request, Deadline.none(), on_event)?
+}
+
+/// `stream` that is over by `deadline`, also if Claude is still writing.
+pub fn Claude.stream_by(claude: Claude, request: Request, deadline: Deadline, on_event: Event -> () fails E) -> Message needs { http.Client, std.sys.Clock } fails { Error, E } {
+    let opened = claude.open_stream(request.to_stream_json(), deadline)?
+    let reader = Reader.new(header(opened.headers, "request-id"))
+    let (_, _, handle) = opened.into_parts()
+    defer http.Client.close_body_quiet(move handle)
+    while !reader.is_done() {
+        if deadline.left_ms() == .Some(0) { fail Error.TimedOut }
+        let chunk = try { http.Client.read_body(mut handle, READ_BYTES)? } catch { error => fail http_error(error) }
+        reader.push(chunk.data)
+        while reader.next()? is .Some(event) { on_event(event)? }
+        if chunk.done { break }
+    }
+    reader.finish()?
+}
+
+priv const READ_BYTES: u64 = 65_536
+/// Every few characters come in an event of their own, so a long answer is much larger than its text.
+priv const STREAM_MAX_BYTES: u64 = 268_435_456
+priv const ERROR_MAX_BYTES: u64 = 1_048_576
+
+/// Waits before the next try, or fails with `error` if there shouldn't be one.
+priv fn Claude.pause(claude: Claude, error: Error, retries: u32, deadline: Deadline) needs { std.sys.Clock } fails { Error } {
+    let .Some(wait) = claude.retry.wait_ms(error, retries, deadline.left_ms()) else { fail error.clone() }
+    std.sys.Clock.sleep(std.time.nanos(std.u64.saturating_mul(wait, 1_000_000)))
 }
 
 priv fn Claude.create_once(claude: Claude, body: str, deadline: Deadline) -> Message needs { http.Client, std.sys.Clock } fails { Error } {
-    let resp = claude.post("/v1/messages", body, deadline)?
-    let id = header(resp, "request-id")
+    // Without streaming nothing arrives until the answer is finished.
+    let req = claude.request("/v1/messages", body, claude.timeout_ms, deadline)?
+    let resp = try { http.Client.execute(req)? } catch { error => fail http_error(error) }
     let answer = std.text.from_utf8_lossy(resp.bytes())
-    if resp.is_ok() { return read_message(answer, id)? }
-    let failure = read_failure(resp.status, answer)
-    if id is .Some(_) { failure.request_id = id }
-    failure.wait_ms = wait_hint(header(resp, "retry-after"))
-    failure.should_retry = match header(resp, "x-should-retry") {
-        .Some("true") => .Some(true),
-        .Some("false") => .Some(false),
-        _ => .None,
-    }
-    fail .Api { failure }
+    if !resp.is_ok() { fail .Api { failure: failure_of(resp.status, resp.headers, answer) } }
+    read_message(answer, header(resp.headers, "request-id"))?
 }
 
-priv fn Claude.post(claude: Claude, path: str, body: str, deadline: Deadline) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Error } {
+/// The response of a stream that has begun.
+priv fn Claude.open_stream(claude: Claude, body: str, deadline: Deadline) -> http.OpenedResponse needs { http.Client, std.sys.Clock } fails { Error } {
+    let retries: u32 = 0
+    loop {
+        match try claude.open_once(body, deadline) {
+            .Ok(opened) => return move opened,
+            .Err(error) => claude.pause(error, retries, deadline)?,
+        }
+        retries += 1
+    }
+}
+
+priv fn Claude.open_once(claude: Claude, body: str, deadline: Deadline) -> http.OpenedResponse needs { http.Client, std.sys.Clock } fails { Error } {
+    // No limit on the whole: `timeout_ms` is for the start and for each pause, and pings come in between.
+    let req = claude.request("/v1/messages", body, 0, deadline)?.with_max_response_bytes(STREAM_MAX_BYTES)
+    let opened = try { http.Client.open(req)? } catch { error => fail http_error(error) }
+    if opened.is_ok() { return move opened }
+    let (status, headers, handle) = opened.into_parts()
+    defer http.Client.close_body_quiet(move handle)
+    let bytes: Vec<u8> = []
+    // If the body breaks off, the status still says enough.
+    while bytes.len() < ERROR_MAX_BYTES {
+        let .Ok(chunk) = try http.Client.read_body(mut handle, READ_BYTES) else { break }
+        bytes.append_copy(chunk.data)
+        if chunk.done { break }
+    }
+    fail .Api { failure: failure_of(status, headers, std.text.from_utf8_lossy(bytes)) }
+}
+
+/// `total_ms` is for the whole exchange, 0 for no limit.
+priv fn Claude.request(claude: Claude, path: str, body: str, total_ms: u64, deadline: Deadline) -> http.ClientRequest needs { std.sys.Clock } fails { Error } {
     if claude.key.expose().is_empty() { fail .Setup { why: "the API key is empty" } }
     let left = deadline.left_ms()
     if left == .Some(0) { fail .TimedOut }
-    let limit = capped(claude.timeout_ms, left)
     let timeout = http.ClientTimeout.default()
     timeout.connect_ms = capped(timeout.connect_ms, left)
-    // Without streaming nothing arrives until the answer is finished.
-    timeout.total_ms = limit
-    timeout.headers_ms = limit
-    timeout.idle_ms = limit
+    timeout.headers_ms = capped(claude.timeout_ms, left)
+    timeout.idle_ms = capped(claude.timeout_ms, left)
+    timeout.total_ms = capped(total_ms, left)
     let base = claude.base_url.strip_suffix("/") ?? claude.base_url
-    let req = try {
+    try {
         let req = http.ClientRequest.post("$base$path")
             .with_json_body(body)
             .with_timeout(timeout)
@@ -90,17 +148,34 @@ priv fn Claude.post(claude: Claude, path: str, body: str, deadline: Deadline) ->
             .with_header("User-Agent", "kvasir/0.1.0")?
         if claude.betas.is_empty() { req } else { req.with_header("anthropic-beta", std.text.join(claude.betas, ","))? }
     } catch { _ => fail .Setup { why: "the API key or a header has a character that isn't allowed" } }
-    try { http.Client.execute(req)? } catch {
-        http.ClientError.Request { kind: .Timeout { .. }, .. } => fail .TimedOut,
-        http.ClientError.Request { kind: .Cancelled, .. } => fail .Cancelled,
-        http.ClientError.Request { kind, .. } => {
+}
+
+priv fn http_error(error: http.ClientError) -> Error {
+    match error {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => .TimedOut,
+            .Cancelled => .Cancelled,
             // These come out the same every time, so they must not look like a lost connection.
-            if kind is .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure { fail .Setup { why: "$kind" } }
-            fail .Network { why: "$kind" }
+            .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure => .Setup { why: "$kind" },
+            _ => .Network { why: "$kind" },
         },
         // An answer arrived, but not one we can read: too large, or badly encoded.
-        http.ClientError.Response { kind, .. } => fail .Garbled { why: "$kind" },
+        .Response { kind, .. } => .Garbled { why: "$kind" },
     }
+}
+
+/// The error in a response, with what its headers say.
+priv fn failure_of(status: u16, headers: http.ClientHeaders, body: str) -> Failure {
+    let failure = read_failure(status, body)
+    let id = header(headers, "request-id")
+    if id is .Some(_) { failure.request_id = id }
+    failure.wait_ms = wait_hint(header(headers, "retry-after"))
+    failure.should_retry = match header(headers, "x-should-retry") {
+        .Some("true") => .Some(true),
+        .Some("false") => .Some(false),
+        _ => .None,
+    }
+    failure
 }
 
 /// The shorter of a timeout and the time left. A timeout of 0 means "no limit" to `http`.
@@ -109,8 +184,8 @@ priv fn capped(timeout_ms: u64, left_ms: Option<u64>) -> u64 {
     if timeout_ms == 0 { left } else { std.num.min(timeout_ms, left) }
 }
 
-priv fn header(resp: http.ClientResponse, name: str) -> Option<str> {
-    match resp.header(name) { .Some(value) => .Some(value.clone()), .None => .None }
+priv fn header(headers: http.ClientHeaders, name: str) -> Option<str> {
+    match headers.get(name) { .Some(value) => .Some(value.clone()), .None => .None }
 }
 
 /// `retry-after`, in seconds and possibly with a fraction. More than a day counts as a day.

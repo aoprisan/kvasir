@@ -49,16 +49,17 @@ pub fn Error.is_temporary(error: Error) -> bool {
 
 /// Reads the body of an error: `{"type":"error","error":{"type":..,"message":..},"request_id":..}`.
 pub fn read_failure(status: u16, body: str) -> Failure {
-    try {
-        let whole = std.json.Cursor.new(std.bytes.of_str(body))
-        let error = whole.field("error")?
-        Failure {
-            status: .Some(status),
-            kind: error.field("type")?.as_str()?,
-            message: error.field("message")?.as_str()?,
-            request_id: whole.opt_str("request_id")?,
-        }
-    } catch {
+    try { failure_at(.Some(status), std.json.Cursor.new(std.bytes.of_str(body)))? } catch {
         std.json.Bad { .. } => Failure { status: .Some(status), kind: "http_error", message: "HTTP $status", request_id: .None },
+    }
+}
+
+priv fn failure_at(status: Option<u16>, whole: std.json.Cursor) -> Failure fails { std.json.Bad } {
+    let error = whole.field("error")?
+    Failure {
+        status,
+        kind: error.field("type")?.as_str()?,
+        message: error.field("message")?.as_str()?,
+        request_id: whole.opt_str("request_id")?,
     }
 }

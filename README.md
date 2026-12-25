@@ -15,15 +15,16 @@ request.reply(message)
 request.user("And for a smaller one?")
 ```
 
-[`examples/chat.blood`](examples/chat.blood) is a whole program, with a tool.
+[`examples/chat.blood`](examples/chat.blood) is a whole program, with a tool. [`examples/story.blood`](examples/story.blood) prints the answer while it is written.
 
 - An answer goes back exactly as it came, so signed thinking and blocks newer than this package survive the round trip.
 - Any field of the API can be sent, also one without a type here: `request.extra.push(("tool_choice", r#"{"type":"auto"}"#))`.
 - Errors that can pass are retried: twice, after 0.5 s and 1 s, or when the server says. `claude.retry` changes that.
 - `claude.create_by(request, kvasir.Deadline.within(30_000))` is over in 30 seconds, with all its tries and waits.
+- `claude.stream(request) { event => .. }` shows the text while it is written, and then returns the same message as `create`. Provide `http.Client.Live` for it: `http.ClientFetch` waits for the whole answer.
 - Your code only `needs { http.Client, std.sys.Clock }`, so `http.Client.Stub` and `std.sys.Clock.Test` test it without a key, a network or real waiting.
 
-> **Early.** The tests run against a fake server; it hasn't been used with the real API yet. No streaming so far.
+> **Early.** The tests run against a fake server; it hasn't been used with the real API yet.
 > Blood is pre-alpha, and **its TLS is unaudited**. Your API key travels over it, so use one with a low spending limit.
 >
 > Unofficial. Not affiliated with Anthropic.
@@ -52,6 +53,6 @@ Package {
 
 ## Work on it
 
-`just ci` checks and tests. `just e2e` runs the example against a fake server on your machine. `just example "a question"` asks the real API and needs `ANTHROPIC_API_KEY`; set `KVASIR_MODEL` for another model. The plan is in [PLAN.md](PLAN.md).
+`just ci` checks and tests. `just e2e` runs the examples against a fake server on your machine. `just example "a question"` and `just story "a question"` ask the real API and need `ANTHROPIC_API_KEY`; set `KVASIR_MODEL` for another model. The plan is in [PLAN.md](PLAN.md).
 
 In the Norse myth, Kvasir was so wise that no question could stump him. Dwarves killed him and brewed his blood into the mead of poetry.

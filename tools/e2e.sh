@@ -1,6 +1,7 @@
 #!/bin/sh
-# Builds the example and runs it against fake_claude.py: once answered, once refused, and once
-# refused at first and answered on the retry.
+# Builds the examples and runs them against fake_claude.py. The chat is once answered, once refused, and
+# once refused at first and answered on the retry. The story has to show its first piece while the server
+# still holds back the rest.
 set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
@@ -9,7 +10,9 @@ trap 'kill $pids 2>/dev/null || :; rm -rf "$tmp"' EXIT
 python3 tools/fake_claude.py 8097 & pids="$!"
 python3 tools/fake_claude.py 8096 529 & pids="$pids $!"
 python3 tools/fake_claude.py 8095 529 1 & pids="$pids $!"
+python3 tools/fake_claude.py 8094 200 0 "$tmp/go" & pids="$pids $!"
 blood build chat.main -o "$tmp/example"
+blood build story.main -o "$tmp/story"
 sleep 1
 export NO_PROXY=127.0.0.1 ANTHROPIC_API_KEY=test
 ANTHROPIC_BASE_URL=http://127.0.0.1:8097 "$tmp/example" > "$tmp/out"
@@ -19,4 +22,17 @@ if ANTHROPIC_BASE_URL=http://127.0.0.1:8096 "$tmp/example" 2> "$tmp/err"; then e
 grep -q 'status: .*529' "$tmp/err"
 ANTHROPIC_BASE_URL=http://127.0.0.1:8095 "$tmp/example" > "$tmp/out"
 grep -q 'The tool says: Sibiu' "$tmp/out"
+ANTHROPIC_BASE_URL=http://127.0.0.1:8094 "$tmp/story" > "$tmp/out" 2> "$tmp/err" & story="$!"
+pids="$pids $story"
+tries=0
+until grep -q 'The first piece' "$tmp/out"; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 50 ]; then echo "the story came without its first piece on time"; cat "$tmp/err"; exit 1; fi
+    sleep 0.1
+done
+if grep -q 'last one' "$tmp/out"; then echo "the server didn't hold back the rest"; exit 1; fi
+touch "$tmp/go"
+wait "$story"
+grep -q 'The first piece and the last one.' "$tmp/out"
+grep -q '(7 tokens)' "$tmp/err"
 echo "e2e: ok"

@@ -60,8 +60,8 @@ test "the time left is rounded up, and stays at 0 once it is over" {
 
 priv const DONE: str = r#"{"id":"msg_1","model":"m","content":[],"stop_reason":"end_turn","usage":{}}"#
 
-/// A reply, and how long it takes to arrive.
-priv struct Step { takes_ms: u64 = 0, reply: http.StubReply }
+/// A reply, how long it takes to arrive, and how long each piece of its body takes when it is streamed.
+priv struct Step { takes_ms: u64 = 0, chunk_ms: u64 = 0, reply: http.StubReply }
 
 priv fn status(status: u16, headers: Vec<(str, str)>) -> Step {
     let all = http.ClientHeaders.new()
@@ -75,7 +75,7 @@ priv layer Script(move steps: Vec<Step>): http.Client needs { http.Client, http.
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
         let step = steps[http.ClientStubCtrl.request_count()]
         // As the real client does: when the timeout is reached, the answer is not waited for.
-        let limit = req.timeout.total_ms
+        let limit = if req.timeout.total_ms == 0 { req.timeout.headers_ms } else { req.timeout.total_ms }
         let late = step.takes_ms >= limit
         std.sys.Clock.Test.advance(std.time.millis((if late { limit } else { step.takes_ms }).to_i64()))
         let reply: http.StubReply = if late { .Err { kind: .Timeout { phase: .Total } } } else { step.reply.clone() }
@@ -83,6 +83,7 @@ priv layer Script(move steps: Vec<Step>): http.Client needs { http.Client, http.
         http.Client.open(req)?
     }
     fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        std.sys.Clock.Test.advance(std.time.millis(steps[http.ClientStubCtrl.request_count() - 1].chunk_ms.to_i64()))
         http.Client.read_body(mut handle, max_bytes)?
     }
     fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
