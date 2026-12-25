@@ -1,0 +1,62 @@
+/// What can go wrong, and what the server said about it.
+namespace kvasir
+
+/// Never holds the key or the request.
+@derive(Eq, Show)
+pub enum Error {
+    /// The request was not sent.
+    Setup { why: str }
+    Api { failure: Failure }
+    /// No answer arrived.
+    Network { why: str }
+    TimedOut
+    /// The server answered with something that isn't a message.
+    Garbled { why: str }
+}
+
+/// An error from the API.
+@derive(Eq, Show)
+pub struct Failure {
+    /// `.None` for an error in the middle of a stream.
+    pub status: Option<u16>
+    /// Such as "overloaded_error"; "http_error" if the body wasn't the API's.
+    pub kind: str
+    pub message: str
+    pub request_id: Option<str>
+    /// How long the server asks us to wait.
+    pub wait_ms: Option<u64> = .None
+    /// The server's own word on trying again, from `x-should-retry`.
+    pub should_retry: Option<bool> = .None
+}
+
+/// Whether the same request could work later: 408, 409, 429, every 5xx (529 is "overloaded"), and lost
+/// connections. The server's `x-should-retry` wins over the status.
+pub fn Error.is_temporary(error: Error) -> bool {
+    match error {
+        .Api { failure } => {
+            if failure.should_retry is .Some(yes) { return yes }
+            match failure.status {
+                .Some(status) => status == 408 || status == 409 || status == 429 || status >= 500,
+                .None => failure.kind == "overloaded_error" || failure.kind == "api_error" || failure.kind == "rate_limit_error",
+            }
+        },
+        .Network { .. } | .TimedOut => true,
+        .Setup { .. } | .Garbled { .. } => false,
+    }
+}
+
+/// Reads the body of an error: `{"type":"error","error":{"type":..,"message":..},"request_id":..}`.
+pub fn read_failure(status: u16, body: str) -> Failure {
+    try {
+        let whole = std.json.Cursor.new(std.bytes.of_str(body))
+        let error = whole.field("error")?
+        Failure {
+            status: .Some(status),
+            kind: error.field("type")?.as_str()?,
+            message: error.field("message")?.as_str()?,
+            request_id: whole.opt_str("request_id")?,
+        }
+    } catch {
+        std.json.Bad { .. } => Failure { status: .Some(status), kind: "http_error", message: "HTTP $status", request_id: .None },
+    }
+}

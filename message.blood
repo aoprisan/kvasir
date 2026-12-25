@@ -1,0 +1,108 @@
+/// What comes back: a message made of blocks.
+namespace kvasir
+
+/// A block Claude wrote. `raw` is its JSON exactly as it arrived.
+///
+/// Send `raw` back, never a block rebuilt from `block`: the API checks the signature of thinking, and a
+/// field this package doesn't know must not get lost on the way.
+@derive(Eq, Show)
+pub struct Received { pub block: Block, pub raw: str }
+
+@derive(Eq, Show)
+pub enum Block {
+    Text { text: str }
+    Thinking { thinking: str }
+    /// `input` is JSON.
+    ToolUse { id: str, name: str, input: str }
+    /// Any other kind, such as "server_tool_use" or one that is newer than this package.
+    Other { kind: str }
+}
+
+@derive(Eq, Show)
+pub enum StopReason {
+    EndTurn, MaxTokens, StopSequence, ToolUse, PauseTurn, Refusal
+    /// One that is newer than this package.
+    Other { reason: str }
+}
+
+@derive(std.Json, Copy, Eq, Show, std.Default)
+pub struct Usage {
+    /// Without what was read from the cache or written to it.
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+    pub cache_creation_input_tokens: Option<u64> = .None
+    pub cache_read_input_tokens: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Message {
+    pub id: str
+    pub model: str
+    pub content: Vec<Received>
+    pub stop_reason: Option<StopReason>
+    pub usage: Usage
+    /// Quote it when you report a problem to Anthropic.
+    pub request_id: Option<str>
+}
+
+/// All the text, without what is between the text blocks.
+pub fn Message.text(message: Message) -> str {
+    let out = ""
+    for part in message.content { if part.block is .Text { text } { out.push(text) } }
+    out
+}
+
+/// Check this before you use the text: a refusal is a normal answer with status 200.
+pub fn Message.is_refusal(message: Message) -> bool { message.stop_reason == .Some(.Refusal) }
+
+/// Reads the body of a successful response.
+pub fn read_message(body: str, request_id: Option<str>) -> Message fails { Error } {
+    try { message_at(std.json.Cursor.new(std.bytes.of_str(body)), request_id)? } catch {
+        bad => fail .Garbled { why: "not a message: $bad" },
+    }
+}
+
+priv fn message_at(from: std.json.Cursor, request_id: Option<str>) -> Message fails { std.json.Bad } {
+    let content: Vec<Received> = []
+    let blocks = from.field("content")?
+    while blocks.next_elem()? is .Some(block) { content.push(read_block(block)?) }
+    let stop: Option<StopReason> = match from.opt_str("stop_reason")? {
+        .Some(reason) => .Some(stop_reason(reason)),
+        .None => .None,
+    }
+    let usage = std.json.decode<Usage>(raw_json(from.field("usage")?)?)?
+    Message {
+        id: from.field("id")?.as_str()?,
+        model: from.field("model")?.as_str()?,
+        content, stop_reason: stop, usage, request_id: request_id.clone(),
+    }
+}
+
+pub fn read_block(from: std.json.Cursor) -> Received fails { std.json.Bad } {
+    let kind = from.field("type")?.as_str()?
+    let block: Block = match kind {
+        "text" => .Text { text: from.field("text")?.as_str()? },
+        "thinking" => .Thinking { thinking: from.str_or("thinking", "")? },
+        "tool_use" => .ToolUse {
+            id: from.field("id")?.as_str()?, name: from.field("name")?.as_str()?, input: raw_json(from.field("input")?)?,
+        },
+        _ => .Other { kind: kind.clone() },
+    }
+    Received { block, raw: raw_json(from)? }
+}
+
+priv fn stop_reason(reason: str) -> StopReason {
+    match reason {
+        "end_turn" => .EndTurn,
+        "max_tokens" => .MaxTokens,
+        "stop_sequence" => .StopSequence,
+        "tool_use" => .ToolUse,
+        "pause_turn" => .PauseTurn,
+        "refusal" => .Refusal,
+        _ => .Other { reason: reason.clone() },
+    }
+}
+
+priv fn raw_json(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    std.text.from_utf8_lossy(value.raw()?)
+}

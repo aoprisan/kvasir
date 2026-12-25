@@ -1,0 +1,44 @@
+# The Claude API, as far as kvasir uses it
+
+Collected on 2026-12-25. **[docs]** is platform.claude.com, **[rs]** is the behaviour of `aoprisan/rust-claude-sdk` 0.4.0. Anything marked [rs] alone still has to be checked against the documentation when its milestone comes.
+
+## Request
+
+`POST https://api.anthropic.com/v1/messages`, JSON.
+
+| Header | Value | Source |
+|---|---|---|
+| `x-api-key` | the key. [rs] sends `Authorization: Bearer` instead and says the API takes both | [rs] |
+| `anthropic-version` | `2026-10-21`, the latest | [docs] |
+| `anthropic-beta` | names joined by commas, only if needed | [rs] |
+
+## What version 2026-10-21 refuses with a 400 [docs]
+
+- `temperature`, `top_p` and `top_k`, on every model.
+- A `document` block directly in an assistant message.
+- A `text` block with a non-empty `citations` in a user message, also inside a `search_result`.
+
+`2023-06-01` is the version before it.
+
+## Errors [rs]
+
+`{"type":"error","error":{"type":"overloaded_error","message":".."},"request_id":".."}`. The request id is also in the header `request-id`, which wins. Another body (from a proxy, say) is `http_error`.
+
+## Retries [rs]
+
+| | |
+|---|---|
+| Retried | lost connections, timeouts, 408, 409, 429, every 5xx (529 is "overloaded") |
+| `x-should-retry` | `true` or `false` wins over the status |
+| Wait | `retry-after` in seconds, maybe with a fraction; else 0.5 s, 1 s, 2 s, up to 8 s |
+| Streams | only opening one is retried, never after it is open |
+
+An error can also come as an event in an open stream. It has no status; `overloaded_error`, `api_error` and `rate_limit_error` are temporary.
+
+## Beta headers [rs]
+
+| Feature | Value |
+|---|---|
+| Fallbacks, `default` | `server-side-fallback-2026-07-01` |
+| Fallbacks, a list of models | `server-side-fallback-2026-06-01` |
+| Task budgets | `task-budgets-2026-03-13` |

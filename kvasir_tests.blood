@@ -1,0 +1,94 @@
+namespace kvasir
+
+priv const ANSWER: str = r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-6","content":[{"type":"thinking","thinking":"Hm.","signature":"c2ln+/="},{"type":"text","text":"Let me look: ","citations":[]},{"type":"tool_use","id":"toolu_1","name":"weather","input":{"city":"Sibiu","days": 2}},{"type":"brand_new","payload":[1,2.50,null]}],"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":12,"output_tokens":7,"cache_read_input_tokens":0,"service_tier":"standard"}}"#
+
+priv fn question() -> Request {
+    let request = Request.new("claude-opus-5-6", 1024)
+    request.user("Will it rain in \"Sibiu\"?")
+    request
+}
+
+priv fn asked(status: u16, body: str) -> Result<Message, Error> needs { http.Client, http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_post("/v1/messages", status, body)
+    try Claude.new("test-key").create(question())
+}
+
+test "a request is encoded as the API documents it" {
+    let request = question()
+    request.system = "Be brief."
+    request.tools.push(Tool { name: "weather", description: "Forecast", input_schema: r#"{"type":"object"}"# })
+    request.extra.push(("tool_choice", r#"{"type":"auto"}"#))
+    assert request.to_json() == r#"{"model":"claude-opus-5-6","max_tokens":1024,"system":"Be brief.","messages":[{"role":"user","content":[{"type":"text","text":"Will it rain in \"Sibiu\"?"}]}],"tools":[{"name":"weather","description":"Forecast","input_schema":{"type":"object"}}],"tool_choice":{"type":"auto"}}"#
+}
+
+test "an answer is read block by block" {
+    let message = read_message(ANSWER, .Some("req_1"))?
+    assert message.text() == "Let me look: "
+    assert message.stop_reason == .Some(.ToolUse)
+    assert message.content.len() == 4
+    assert message.content[0].block == Block.Thinking { thinking: "Hm." }
+    assert message.content[2].block == Block.ToolUse { id: "toolu_1", name: "weather", input: r#"{"city":"Sibiu","days": 2}"# }
+    assert message.content[3].block == Block.Other { kind: "brand_new" }
+    assert message.usage.input_tokens == 12
+    assert message.usage.cache_read_input_tokens == .Some(0)
+    assert message.request_id == .Some("req_1")
+}
+
+test "an answer goes back byte for byte, with blocks and fields this package doesn't know" {
+    let request = question()
+    request.reply(read_message(ANSWER, .None)?)
+    request.turns.push(.User { parts: [.ToolResult { id: "toolu_1", content: "Sunny", is_error: false }] })
+    let from = ANSWER.find("[{\"type\":\"thinking\"")?
+    let to = ANSWER.find(",\"stop_reason\"")?
+    let sent = request.to_json()
+    assert sent.contains("{\"role\":\"assistant\",\"content\":${ANSWER[from..to]}}")
+    assert sent.ends_with(r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"Sunny","is_error":false}]}]}"#)
+}
+
+test "a refusal is an answer, and an unknown stop reason is kept" {
+    assert read_message(ANSWER.replace("\"stop_reason\":\"tool_use\"", "\"stop_reason\":\"refusal\""), .None)?.is_refusal()
+    let later = read_message(ANSWER.replace("\"stop_reason\":\"tool_use\"", "\"stop_reason\":\"naptime\""), .None)?
+    assert later.stop_reason == .Some(.Other { reason: "naptime" })
+}
+
+test "a body that isn't a message is garbled, never a trap" {
+    for body in ["", "{}", "[]", "null", ANSWER[0..200], ANSWER.replace("\"usage\"", "\"use\"")] {
+        let refused = try { let _ = read_message(body, .None)?
+            false } catch { Error.Garbled { .. } => true, _ => ? }
+        assert refused
+    }
+}
+
+test "create returns the message" {
+    provide { http.Client.Stub(.empty()) } {
+        assert asked(200, ANSWER)?.id == "msg_1"
+    }
+}
+
+test "an API error keeps its kind, message and request id" {
+    provide { http.Client.Stub(.empty()) } {
+        let result = asked(529, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"},"request_id":"req_9"}"#)
+        let .Err(error) = result else { return assert false }
+        assert error == Error.Api { failure: Failure { status: .Some(529), kind: "overloaded_error", message: "Overloaded", request_id: .Some("req_9") } }
+        assert error.is_temporary()
+    }
+}
+
+test "x-should-retry wins over the status" {
+    let failure = read_failure(400, "<html>")
+    assert failure.kind == "http_error"
+    assert !Error.Api { failure: failure.clone() }.is_temporary()
+    failure.should_retry = .Some(true)
+    assert Error.Api { failure }.is_temporary()
+}
+
+test "without a key nothing is sent" {
+    provide { http.Client.Stub(.empty()) } {
+        let result = try Claude.new(" ").create(question())
+        assert result == .Err(.Setup { why: "the API key is empty" })
+    }
+}
+
+test "the key is not shown" {
+    assert !"${Claude.new("sk-secret").key}".contains("secret")
+}

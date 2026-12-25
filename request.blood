@@ -1,0 +1,89 @@
+/// What is sent. Everything here is pure: values in, JSON text out.
+namespace kvasir
+
+@derive(Eq, Show)
+pub struct Request {
+    pub model: str
+    pub max_tokens: u64
+    pub system: str = ""
+    pub turns: Vec<Turn> = []
+    pub tools: Vec<Tool> = []
+    /// Any other field of the API: its name, and its value as JSON.
+    pub extra: Vec<(str, str)> = []
+}
+
+@derive(Eq, Show)
+pub enum Turn {
+    User { parts: Vec<Part> }
+    /// What Claude said, block for block as it arrived.
+    Assistant { raw: Vec<str> }
+}
+
+@derive(Eq, Show)
+pub enum Part {
+    Text { text: str }
+    /// The answer to a `Block.ToolUse`, by its id.
+    ToolResult { id: str, content: str, is_error: bool }
+    /// A block this package has no type for yet, as JSON.
+    Raw { json: str }
+}
+
+@derive(Eq, Show)
+pub struct Tool {
+    pub name: str
+    pub description: str
+    /// JSON Schema of the input.
+    pub input_schema: str
+}
+
+pub fn Request.new(model: str, max_tokens: u64) -> Request { Request { model: model.clone(), max_tokens } }
+
+pub fn Request.user(mut request: Request, text: str) {
+    request.turns.push(.User { parts: [.Text { text: text.clone() }] })
+}
+
+/// Adds an answer to the conversation, so that the next request carries on from it.
+pub fn Request.reply(mut request: Request, message: Message) {
+    let raw: Vec<str> = []
+    for part in message.content { raw.push(part.raw.clone()) }
+    request.turns.push(.Assistant { raw })
+}
+
+/// The body of a request, as JSON text.
+pub fn Request.to_json(request: Request) -> str {
+    let out = "{\"model\":${std.json.encode(request.model)},\"max_tokens\":${request.max_tokens}"
+    if !request.system.is_empty() { out.push(",\"system\":${std.json.encode(request.system)}") }
+    let turns: Vec<str> = []
+    for turn in request.turns { turns.push(turn_json(turn)) }
+    out.push(",\"messages\":[${std.text.join(turns, ",")}]")
+    if !request.tools.is_empty() {
+        let tools: Vec<str> = []
+        for tool in request.tools {
+            tools.push("{\"name\":${std.json.encode(tool.name)},\"description\":${std.json.encode(tool.description)},\"input_schema\":${tool.input_schema}}")
+        }
+        out.push(",\"tools\":[${std.text.join(tools, ",")}]")
+    }
+    for (name, json) in request.extra { out.push(",${std.json.encode(name)}:$json") }
+    out.push("}")
+    out
+}
+
+priv fn turn_json(turn: Turn) -> str {
+    match turn {
+        .User { parts } => {
+            let all: Vec<str> = []
+            for part in parts { all.push(part_json(part)) }
+            "{\"role\":\"user\",\"content\":[${std.text.join(all, ",")}]}"
+        },
+        .Assistant { raw } => "{\"role\":\"assistant\",\"content\":[${std.text.join(raw, ",")}]}",
+    }
+}
+
+priv fn part_json(part: Part) -> str {
+    match part {
+        .Text { text } => "{\"type\":\"text\",\"text\":${std.json.encode(text)}}",
+        .ToolResult { id, content, is_error } =>
+            "{\"type\":\"tool_result\",\"tool_use_id\":${std.json.encode(id)},\"content\":${std.json.encode(content)},\"is_error\":$is_error}",
+        .Raw { json } => json.clone(),
+    }
+}
