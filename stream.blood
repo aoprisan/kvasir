@@ -112,6 +112,8 @@ priv fn Reader.take(mut reader: Reader, json: str) -> Event fails { Error, std.j
             let (received, dropped) = finished(reader.open[at])?
             let _ = reader.open.try_remove(at)
             reader.closed.push((index, received.clone()))
+            // `message_start` named the model that was asked, and another one has taken over.
+            if received.block is .Other { kind: "fallback" } && model_after(received.raw) is .Some(model) { reader.message.model = model.clone() }
             if dropped is .Some(input) { reader.message.dropped.push(input.clone()) }
             return .Block { received }
         },
@@ -148,6 +150,12 @@ priv fn Reader.take(mut reader: Reader, json: str) -> Event fails { Error, std.j
         _ => (),
     }
     .Other { json: json.clone() }
+}
+
+priv fn model_after(fallback: str) -> Option<str> {
+    try {
+        match std.json.Cursor.new(std.bytes.of_str(fallback)).opt_field("to")? { .Some(to) => to.opt_str("model")?, .None => .None }
+    } catch { std.json.Bad { .. } => .None }
 }
 
 /// Adds a delta to its block.

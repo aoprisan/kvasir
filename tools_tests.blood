@@ -292,3 +292,47 @@ test "counts that can't be true don't stop the loop" {
     add_usage(mut usage, usage.clone())
     assert usage.input_tokens == std.u64.MAX
 }
+
+/// The kinds of the blocks in the last answer that is sent back.
+priv fn kinds_back(request: Request) -> Vec<str> {
+    let kinds: Vec<str> = []
+    let .Some(at) = last_answer(request) else { return kinds }
+    if request.turns[at] is .Assistant { raw } { for json in raw { kinds.push(kind_of(json) ?? "?") } }
+    kinds
+}
+
+priv fn block(kind: str, id: str) -> str { "{\"type\":\"$kind\",\"id\":\"$id\",\"name\":\"n\",\"input\":{}}" }
+
+test "what a declined model left behind is neither run nor sent back" {
+    let found = r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":[]}"#
+    let before = "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"s\"},{\"type\":\"redacted_thinking\",\"data\":\"d\"},{\"type\":\"connector_text\",\"text\":\"c\"},$TEXT,${block("server_tool_use", "s1")},$found,${block("server_tool_use", "s2")},${block("tool_use", "old")}"
+    let turn = "$before,{\"type\":\"fallback\",\"from\":{\"model\":\"m\"},\"to\":{\"model\":\"n\"}},{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"t\"},${block("server_tool_use", "s3")},${block("tool_use", "new")}"
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([answer("tool_use", turn), answer("end_turn", "")]) } {
+        let request = greeting()
+        let ran: Vec<str> = []
+        let _ = Claude.new("k").run_tools(mut request) { call =>
+            ran.push(call.id.clone())
+            Output.text("ok")
+        }?
+        assert ran == ["new"]
+        assert kinds_back(request) == ["text", "server_tool_use", "web_search_tool_result", "fallback", "thinking", "server_tool_use", "tool_use"]
+        assert request.turns[2] == .User { parts: [result("new", "ok", false)] }
+    }
+}
+
+test "a call of a server tool without a result goes back only if the API carries on" {
+    for (stop, stays) in [("max_tokens", false), ("model_context_window_exceeded", false), ("end_turn", false), ("pause_turn", true), ("tool_use", true)] {
+        for kind in ["server_tool_use", "mcp_tool_use"] {
+            let body = "{\"id\":\"m\",\"model\":\"m\",\"content\":[$TEXT,${block(kind, "s")}],\"stop_reason\":\"$stop\",\"usage\":{}}"
+            let request = greeting()
+            request.reply(read_message(body, .None)?)
+            assert kinds_back(request).contains(kind) == stays
+        }
+    }
+}
+
+test "after a refusal the request is as it was" {
+    let request = greeting()
+    request.reply(read_message(r#"{"id":"m","model":"m","content":[],"stop_reason":"refusal","container":{"id":"c1"},"usage":{}}"#, .None)?)
+    assert request == greeting()
+}

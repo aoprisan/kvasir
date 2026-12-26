@@ -165,6 +165,7 @@ test "an answer has its citations, its container and the reason of a refusal" {
     assert all[2].source == .Some("kb")
     assert all[2].index == .Some(3)
     let request = Request.new("m", 9)
+    message.stop_reason = .Some(.EndTurn)
     request.reply(message)
     assert request.container == .Some("c1")
     let plain = read_message(r#"{"id":"m","model":"m","content":[],"stop_reason":"model_context_window_exceeded","container":null,"stop_details":null,"usage":{}}"#, .None)?

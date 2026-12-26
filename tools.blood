@@ -32,7 +32,7 @@ pub struct Limits {
 /// How a tool loop ended.
 @derive(Eq, Show)
 pub struct Run {
-    /// The last answer. It is already part of the request, unless it was refused.
+    /// The last answer. It is already part of the request, unless `Request.reply` left it out.
     pub message: Message
     pub requests: u32
     /// Of all answers together.
@@ -95,7 +95,7 @@ priv fn tool_loop(mut request: Request, limits: Limits, handler: Call -> Output 
 }
 
 priv fn has_calls(message: Message) -> bool {
-    for part in message.content { if part.block is .ToolUse { .. } { return true } }
+    for part in kept_of(message) { if part.block is .ToolUse { .. } { return true } }
     false
 }
 

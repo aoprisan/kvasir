@@ -144,8 +144,9 @@ priv fn message_at(from: std.json.Cursor, request_id: Option<str>) -> Message fa
         .Some(reason) => .Some(stop_reason(reason)),
         .None => .None,
     }
-    let usage_raw = raw_json(from.field("usage")?)?
-    let usage = std.json.decode<Usage>(usage_raw)?
+    // An answer is not lost over its bill.
+    let usage_raw = opt_raw(from, "usage")? ?? "{}"
+    let usage = try { std.json.decode<Usage>(usage_raw)? } catch { std.json.Bad { .. } => Usage {} }
     Message {
         id: from.field("id")?.as_str()?,
         model: from.field("model")?.as_str()?,

@@ -294,11 +294,12 @@ pub fn Claude.delete_file(claude: Claude, id: str) needs { http.Client, std.sys.
 /// The API's own limit is 500 MB.
 priv const FILE_MAX_BYTES: u64 = 536_870_912
 
-/// A line that isn't in the file: no file holds its own hash. Whoever wrote the file could guess any other
+/// A line that isn't in the file: no file holds its own hash, and MIME
+/// allows 70 characters, so this is most of one. Whoever wrote the file could guess any other
 /// name, and make us look for a free one for a long time.
 priv fn boundary_for(bytes: [u8]) -> str {
     let out = std.bytes.of_str("kvasir-")
-    for byte in std.crypto.sha256(bytes) { out.push_hex(byte.to_u64(), 2, .Lower) }
+    for byte in std.crypto.sha256(bytes)[0..24] { out.push_hex(byte.to_u64(), 2, .Lower) }
     std.text.from_utf8_lossy(out)
 }
 

@@ -150,7 +150,7 @@ test "a file is sent as a form, and its id used from then on" {
             "Method.Get /v1/files/file_1/content", "Method.Delete /v1/files/file_1",
         ]
         let line = boundary_for(std.bytes.of_str("x kvasir-0 y"))
-        assert line.len() == 71
+        assert line.len() == 55
         let all = http.ClientStubCtrl.requests()
         assert all[0].headers.get("content-type") == .Some("multipart/form-data; boundary=$line")
         let .Bytes { data } = all[0].body else { return assert false }
@@ -194,7 +194,7 @@ test "an id can't leave its place in the address, and an answer that doesn't fit
 }
 
 test "a delete whose answer got lost is not a failure" {
-    let cases: Vec<(Vec<Step>, bool)> = [([broken(.Transport { detail: "reset" }), status(404, [])], true), ([status(404, [])], false)]
+    let cases: Vec<(Vec<Step>, bool)> = [([broken(.Transport { detail: "reset" }), status(404, [])], true), ([status(404, [])], false), ([status(429, []), status(404, [])], false), ([status(500, []), status(429, []), status(404, [])], true)]
     for (steps, works) in cases {
         provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script(steps.clone()) } {
             assert (try Claude.new("k").delete_file("f")).is_ok() == works

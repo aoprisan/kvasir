@@ -52,7 +52,7 @@ test "a refusal is an answer, and an unknown stop reason is kept" {
 }
 
 test "a body that isn't a message is garbled, never a trap" {
-    for body in ["", "{}", "[]", "null", ANSWER[0..200], ANSWER.replace("\"usage\"", "\"use\"")] {
+    for body in ["", "{}", "[]", "null", ANSWER[0..200], ANSWER.replace("\"content\"", "\"contents\"")] {
         let refused = try { let _ = read_message(body, .None)?
             false } catch { Error.Garbled { .. } => true, _ => ? }
         assert refused
@@ -91,4 +91,12 @@ test "without a key nothing is sent" {
 
 test "the key is not shown" {
     assert !"${Claude.new("sk-secret").key}".contains("secret")
+}
+
+test "an answer isn't lost because its counts are odd" {
+    for usage in ["null", "7", "{\"input_tokens\":null}", "{\"input_tokens\":1.5}"] {
+        let message = read_message("{\"id\":\"m\",\"model\":\"m\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}],\"stop_reason\":\"end_turn\",\"usage\":$usage}", .None)?
+        assert message.text() == "x" && message.usage == Usage {}
+    }
+    assert read_message(r#"{"id":"m","model":"m","content":[],"stop_reason":"end_turn"}"#, .None)?.usage_raw == "{}"
 }
