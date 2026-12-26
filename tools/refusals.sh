@@ -8,7 +8,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 blood check > "$tmp/said" 2>&1 || { cat "$tmp/said"; exit 1; }
-cp -R "$root"/*.blood "$root/package.lock" "$root/.blood" "$root/examples" "$tmp"  # .blood is what makes it fast
+cp -R "$root"/*.blood "$root/package.lock" "$root/examples" "$tmp"
 cd "$tmp"
 failed=0
 

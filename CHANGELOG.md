@@ -2,7 +2,7 @@
 
 ## 0.1.0, 2026-12-26
 
-The first version, for Blood 0.0.22 and version 2026-10-21 of the Claude API.
+The first version, for Blood 0.0.23 and version 2026-10-21 of the Claude API.
 
 - Messages: `create`, `stream`, `run_tools` and `stream_tools`, with retries and deadlines.
 - A tool call that was cut off never runs, and answers that the API says to discard don't go back to it.
