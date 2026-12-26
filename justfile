@@ -15,7 +15,11 @@ check:
 test *args:
     blood test {{args}}
 
-ci: check test
+ci: check test refusals
+
+# Tools that must not compile, and what the compiler says
+refusals:
+    tools/refusals.sh
 
 # Only our own files; without names it also reports on the http package
 lint:

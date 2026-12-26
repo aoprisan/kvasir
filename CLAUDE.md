@@ -25,6 +25,9 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - `client.blood`: `Claude`, `create`, and the only code that touches `http.Client`.
 - `retry.blood`: `Retry` and `Deadline`. `Retry.wait_ms` decides whether and how long to wait, and is pure.
 - `stream.blood`: `Event` and `Reader`, which turns bytes into events and a `Message`. Pure.
+- `tools.blood`: `run_tools`, `Call`, `Output` and `Run`. The steps on `Request` are pure.
+- `schema.blood`: the derives `Tools` and `Schema`, which write JSON Schema. `std.Json` reads the values.
+- `tools/refusals.sh`: tools that must not compile, and the message for each. A new refusal gets a case there.
 - `error.blood`: `Error` and `Failure`.
 - `docs/wire.md`: headers, errors, retries and the 2026-10-21 rules, with their sources.
 
@@ -57,6 +60,10 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - `http` reads a timeout of 0 as "no limit", so time left is rounded up and 0 is handled before the request.
 - A closure type can't name an error, only pass on `fails E`: `Event -> () fails E`. Don't declare `E` in `<..>`, or every call has to spell it out.
 - A `priv fn T.method` is seen only in its own file, a plain `priv fn` in the whole package.
+- A trait can't name itself in the `uses` of its `@deriver`: the derive reaches it as `s.trait_def`.
+- A `let` in `quote { .. }` can't be named from outside it. Use `std.meta.let_expr` with `std.meta.local`.
+- `std.meta.recursive` doesn't see a type inside itself through a `Vec` or another type. `contains_itself` in `schema.blood` does.
+- `try` makes a `Result` of one error type only. With two it gives an `Option`: `let x: Option<T> = try f()`.
 - `http.ClientFetch` buffers the whole body in `open`; `http.Client.Live` and `http.Client.Reactor` stream.
 - `http.SseParser` refuses a line over 1 MiB, so a single event can't be larger.
 - Two `blood build` at once in one workspace can fail with "source was superseded by a newer owner".

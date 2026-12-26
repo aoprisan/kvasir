@@ -1,0 +1,170 @@
+/// The tool loop: ask, run what Claude calls, send the results, and again until the answer is finished.
+namespace kvasir
+
+/// A tool Claude wants to run. `input` is JSON written by a model: it can be anything.
+@derive(Eq, Show)
+pub struct Call { pub id: str, pub name: str, pub input: str }
+
+/// What a tool says to Claude. An error doesn't end the loop: Claude reads it and can try another way.
+@derive(Eq, Show)
+pub struct Output { pub content: str, pub is_error: bool = false }
+
+pub fn Output.text(content: str) -> Output { Output { content: content.clone() } }
+pub fn Output.error(content: str) -> Output { Output { content: content.clone(), is_error: true } }
+
+/// Limits of `Claude.run_tools_by`.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// The most answers one call of the loop asks for.
+    pub max_requests: u32 = 20
+    /// For everything together. It can't interrupt a tool.
+    pub deadline: Deadline = Deadline.none()
+}
+
+/// How a tool loop ended.
+@derive(Eq, Show)
+pub struct Run {
+    /// The last answer. It is already part of the request.
+    pub message: Message
+    pub requests: u32
+    /// Of all answers together.
+    pub usage: Usage
+}
+
+/// False if `max_requests` came before the end. Call the loop again with the same request to carry on.
+pub fn Run.is_finished(run: Run) -> bool {
+    !(run.message.stop_reason is .Some(.ToolUse | .PauseTurn))
+}
+
+/// Asks, runs the tools Claude calls, and asks again with their results, until Claude is done:
+///
+///     request.tools = kvasir.tools_of<Skill>()
+///     let run = claude.run_tools(mut request) { call =>
+///         call.answer<Skill> { skill => match skill { .weather { city } => .text(weather(city)) } }
+///     }?
+///
+/// `request` grows with every answer and every result, and stays usable whatever happens. After an error,
+/// also one of `handler`, or after `max_requests`, call this again: it first runs the calls that have no
+/// result yet, and no call twice. To ask something new, add a `request.user(..)`.
+///
+/// Any other end than a finished turn, such as `max_tokens` or a refusal, ends the loop too: check
+/// `run.message`.
+pub fn Claude.run_tools(claude: Claude, mut request: Request, handler: Call -> Output fails E) -> Run needs { http.Client, std.sys.Clock } fails { Error, E } {
+    claude.run_tools_by(mut request, Limits {}, handler)?
+}
+
+/// `run_tools` with limits of your own.
+pub fn Claude.run_tools_by(claude: Claude, mut request: Request, limits: Limits, handler: Call -> Output fails E) -> Run needs { http.Client, std.sys.Clock } fails { Error, E } {
+    request.run_calls(handler)?
+    let requests: u32 = 0
+    let usage = Usage {}
+    loop {
+        let message = claude.create_by(request, limits.deadline)?
+        requests += 1
+        usage.add(message.usage)
+        request.reply(message)
+        let more = match message.stop_reason {
+            .Some(.ToolUse) => !request.calls().is_empty(),
+            .Some(.PauseTurn) => true,
+            _ => {
+                request.decline_calls()
+                false
+            },
+        }
+        if !more || requests >= limits.max_requests { return Run { message, requests, usage } }
+        request.run_calls(handler)?
+    }
+}
+
+/// The calls of the last answer that have no result yet.
+pub fn Request.calls(request: Request) -> Vec<Call> {
+    let open: Vec<Call> = []
+    let .Some(at) = last_answer(request) else { return open }
+    let .Assistant { raw } = request.turns[at] else { return open }
+    for json in raw {
+        let .Ok(received) = try read_block(std.json.Cursor.new(std.bytes.of_str(json))) else { continue }
+        if received.block is .ToolUse { id, name, input } && !has_result(request, at + 1, id) {
+            open.push(Call { id: id.clone(), name: name.clone(), input: input.clone() })
+        }
+    }
+    open
+}
+
+/// Runs the calls of the last answer, one after the other, and adds their results. This is the step of
+/// `run_tools` for a loop of your own, such as one over `stream`: do it only if the stop reason is
+/// `.ToolUse`, since the input of other calls can be incomplete.
+pub fn Request.run_calls(mut request: Request, handler: Call -> Output fails E) fails { E } {
+    for call in request.calls() {
+        let output = handler(call)?
+        request.add_result(call.id, output)
+    }
+}
+
+/// Answers the calls of the last answer with an error, without running them. The API refuses a
+/// conversation in which a call has no result.
+pub fn Request.decline_calls(mut request: Request) {
+    for call in request.calls() { request.add_result(call.id, Output.error("not run: the answer ended early")) }
+}
+
+/// Reads the call as one of the tools of `T`. An unknown name or input that doesn't fit becomes an error
+/// for Claude, and `handler` isn't called.
+pub fn Call.answer<T: std.Json + Tools>(call: Call, handler: T -> Output fails E) -> Output fails { E } {
+    let known = false
+    for tool in tools_of<T>() { if tool.name == call.name { known = true } }
+    if !known { return Output.error("there is no tool with this name") }
+    let input = call.input
+    let tool = try { std.json.decode<T>("{${std.json.encode(call.name)}:$input}")? } catch {
+        bad => return Output.error("the input doesn't fit: ${bad.format()}"),
+    }
+    handler(tool)?
+}
+
+priv fn Usage.add(mut usage: Usage, more: Usage) {
+    usage.input_tokens += more.input_tokens
+    usage.output_tokens += more.output_tokens
+    usage.cache_creation_input_tokens = sum(usage.cache_creation_input_tokens, more.cache_creation_input_tokens)
+    usage.cache_read_input_tokens = sum(usage.cache_read_input_tokens, more.cache_read_input_tokens)
+}
+
+priv fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .None && b is .None { .None } else { .Some((a ?? 0) + (b ?? 0)) }
+}
+
+priv fn last_answer(request: Request) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..request.turns.len() { if request.turns[i] is .Assistant { .. } { found = .Some(i) } }
+    found
+}
+
+/// Whether one of the turns from `from` on answers the call `id`.
+priv fn has_result(request: Request, from: u64, id: str) -> bool {
+    for i in from..request.turns.len() {
+        if request.turns[i] is .User { parts } {
+            for part in parts { if part is .ToolResult { id: answered, .. } && answered == id { return true } }
+        }
+    }
+    false
+}
+
+/// Puts a result right after the last answer, behind the results already there and before anything else,
+/// as the API wants it.
+priv fn Request.add_result(mut request: Request, id: str, output: Output) {
+    let result = Part.ToolResult { id: id.clone(), content: output.content.clone(), is_error: output.is_error }
+    let at = (last_answer(request) ?? request.turns.len()) + 1
+    if at >= request.turns.len() {
+        request.turns.push(.User { parts: [result] })
+        return
+    }
+    let old = request.turns[at].clone()
+    let .User { parts } = old else { return }
+    let (all, placed): (Vec<Part>, bool) = ([], false)
+    for part in move parts {
+        if !placed && !(part is .ToolResult { .. }) {
+            all.push(result.clone())
+            placed = true
+        }
+        all.push(part)
+    }
+    if !placed { all.push(result) }
+    request.turns[at] = .User { parts: all }
+}

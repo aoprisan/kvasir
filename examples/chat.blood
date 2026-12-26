@@ -1,9 +1,12 @@
 /// Asks one question, answers a tool call, and prints the result. Needs ANTHROPIC_API_KEY:
-/// `just example "Will it rain in Sibiu?"`. This is the loop that milestone 3 turns into `run_tools`.
+/// `just example "Will it rain in Sibiu?"`.
 namespace chat
 
-@derive(std.Json)
-struct Place { city: str }
+@derive(std.Json, kvasir.Tools)
+enum Skill {
+    /// Today's weather for a city
+    weather { city: str }
+}
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
@@ -30,30 +33,12 @@ pub fn main() -> u8 {
 fn talk(text: str) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { kvasir.Error, std.sys.IoError } {
     let claude = kvasir.Claude.from_env()?
     let request = kvasir.Request.new(std.sys.Env.var("KVASIR_MODEL") ?? "claude-haiku-5-5", 1024)
-    request.tools.push(kvasir.Tool {
-        name: "weather",
-        description: "Today's weather for a city",
-        input_schema: r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"#,
-    })
+    request.tools = kvasir.tools_of<Skill>()
     request.user(text)
-    for _ in 0..5 {
-        let message = claude.create(request)?
-        request.reply(message)
-        if message.is_refusal() { return std.sys.Stdio.write_out("Claude declined to answer.\n")? }
-        let results: Vec<kvasir.Part> = []
-        for part in message.content {
-            if part.block is .ToolUse { id, input, .. } {
-                let (content, is_error) = weather(input)
-                results.push(.ToolResult { id: id.clone(), content, is_error })
-            }
-        }
-        if results.is_empty() { return std.sys.Stdio.write_out("${message.text()}\n")? }
-        request.turns.push(.User { parts: results })
-    }
-}
-
-/// A model can get the input wrong, so a bad one is an answer to the model and not a failure here.
-fn weather(input: str) -> (str, bool) {
-    let place = try { std.json.decode<Place>(input)? } catch { bad => return ("the input doesn't fit: $bad", true) }
-    ("${place.city}: sunny, 3 degrees", false)
+    let run = claude.run_tools(mut request) { call =>
+        call.answer<Skill> { skill => match skill { .weather { city } => kvasir.Output.text("$city: sunny, 3 degrees") } }
+    }?
+    if run.message.is_refusal() { return std.sys.Stdio.write_out("Claude declined to answer.\n")? }
+    std.sys.Stdio.write_out("${run.message.text()}\n")?
+    if !run.is_finished() { std.sys.Stdio.eprintln("(stopped after ${run.requests} requests)") }
 }

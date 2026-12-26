@@ -37,6 +37,19 @@ From `build-with-claude/streaming`, read on 2026-12-25. `"stream": true` in the 
 - The call of a strict tool can stay open, without a `content_block_stop`. **Run tools only if the stop reason is `tool_use`.**
 - Resumable messages (beta): a `content_block_stop` with `incomplete: true` is not part of the message.
 
+## Tools [docs]
+
+From `agents-and-tools/tool-use/` (`handle-tool-calls`, `parallel-tool-use`, `define-tools`, `strict-tool-use`, `tool-runner`) and `build-with-claude/handling-stop-reasons`, read on 2026-12-26.
+
+- Every `tool_use` needs a `tool_result`, all in the one user turn right after it, before any text. Otherwise: 400.
+- A call that wasn't run gets a result with `is_error: true` that says so.
+- `tool_use`: run the calls. `pause_turn`: send the answer back with no user turn after it. After any other stop reason, don't run the calls in it.
+- Next to `tool_use` there can be a `server_tool_use` that waits. It goes back unchanged and gets no result.
+- `max_tokens` in the middle of a call: ask again with a higher `max_tokens`.
+- `container` in an answer has to be sent with the next request.
+- A tool's name is 1 to 128 of `a-zA-Z0-9_-`.
+- `tool_choice` `any` and `tool` are refused by the newest models, and in a loop would never let it end.
+
 ## Retries [rs]
 
 | | |

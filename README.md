@@ -22,7 +22,25 @@ request.user("And for a smaller one?")
 - Errors that can pass are retried: twice, after 0.5 s and 1 s, or when the server says. `claude.retry` changes that.
 - `claude.create_by(request, kvasir.Deadline.within(30_000))` is over in 30 seconds, with all its tries and waits.
 - `claude.stream(request) { event => .. }` shows the text while it is written, and then returns the same message as `create`. Provide `http.Client.Live` for it: `http.ClientFetch` waits for the whole answer.
+- `claude.run_tools(mut request) { call => .. }` runs the tools Claude calls until the answer is finished (below).
 - Your code only `needs { http.Client, std.sys.Clock }`, so `http.Client.Stub` and `std.sys.Clock.Test` test it without a key, a network or real waiting.
+
+Tools are an enum. The doc comments and field types become what Claude reads:
+
+```blood
+@derive(std.Json, kvasir.Tools)
+enum Skill {
+    /// Today's weather for a city
+    weather { city: str }
+}
+
+request.tools = kvasir.tools_of<Skill>()
+let run = claude.run_tools(mut request) { call =>
+    call.answer<Skill> { skill => match skill { .weather { city } => kvasir.Output.text(forecast(city)) } }
+}?
+```
+
+Input that doesn't fit goes back to Claude as an error, and your function isn't called. After an error or `max_requests`, call `run_tools` again with the same request: it carries on, and no call that has a result runs twice.
 
 > **Early.** The tests run against a fake server; it hasn't been used with the real API yet.
 > Blood is pre-alpha, and **its TLS is unaudited**. Your API key travels over it, so use one with a low spending limit.
@@ -53,6 +71,6 @@ Package {
 
 ## Work on it
 
-`just ci` checks and tests. `just e2e` runs the examples against a fake server on your machine. `just example "a question"` and `just story "a question"` ask the real API and need `ANTHROPIC_API_KEY`; set `KVASIR_MODEL` for another model. The plan is in [PLAN.md](PLAN.md).
+`just ci` checks and tests, also that wrong tools don't compile. `just e2e` runs the examples against a fake server on your machine. `just example "a question"` and `just story "a question"` ask the real API and need `ANTHROPIC_API_KEY`; set `KVASIR_MODEL` for another model. The plan is in [PLAN.md](PLAN.md).
 
 In the Norse myth, Kvasir was so wise that no question could stump him. Dwarves killed him and brewed his blood into the mead of poetry.

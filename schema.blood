@@ -1,0 +1,238 @@
+/// Turns your own types into JSON Schema. Doc comments are the text the model reads.
+namespace kvasir
+
+/// A type a tool can take: `str`, `bool`, numbers, `Option`, `Vec`, and your own with
+/// `@derive(std.Json, kvasir.Schema)`: a struct, or an enum without fields. `std.Json` reads the values, so
+/// `@std.Json(rename: ..)` counts here too. A type can't contain itself.
+@deriver(derive_schema, attr_owner: std.Json, uses: [push_text, end_schema])
+pub trait Schema {
+    /// Appends the schema. `about` is the doc comment of the field, or empty.
+    fn write_schema(mut out: str, about: str)
+}
+
+/// An enum with one variant for each tool, and the fields of a variant as its input:
+///
+///     @derive(std.Json, kvasir.Tools)
+///     enum Skill {
+///         /// Today's weather for a city
+///         weather { city: str }
+///     }
+///
+/// The doc comment tells the model what the tool does, so a variant without one is refused.
+@deriver(derive_tools, attr_owner: std.Json, uses: [Schema, push_text, push_tool])
+pub trait Tools {
+    fn write_tools(mut tools: Vec<Tool>)
+}
+
+/// The tools of `T`, for `Request.tools`.
+pub fn tools_of<T: Tools>() -> Vec<Tool> {
+    let tools: Vec<Tool> = []
+    Tools.write_tools<T>(mut tools)
+    tools
+}
+
+/// The JSON Schema of `T`.
+pub fn schema_of<T: Schema>() -> str {
+    let out = ""
+    Schema.write_schema<T>(mut out, "")
+    out
+}
+
+/// For the derives.
+pub fn push_text(mut out: str, text: str) { out.push(text) }
+
+/// For the derives. Ends an object with the first of the two descriptions that isn't empty.
+pub fn end_schema(mut out: str, about: str, own: str) {
+    let text = if about.is_empty() { own } else { about }
+    if !text.is_empty() { out.push(",\"description\":${std.json.encode(text)}") }
+    out.push("}")
+}
+
+/// For the derives.
+pub fn push_tool(mut tools: Vec<Tool>, name: str, description: str, input_schema: str) {
+    tools.push(Tool { name: name.clone(), description: description.clone(), input_schema: input_schema.clone() })
+}
+
+priv fn simple(mut out: str, kind: str, about: str) {
+    out.push("{\"type\":\"$kind\"")
+    end_schema(mut out, about, "")
+}
+
+impl Schema for str { fn write_schema(mut out: str, about: str) { simple(mut out, "string", about) } }
+impl Schema for bool { fn write_schema(mut out: str, about: str) { simple(mut out, "boolean", about) } }
+impl Schema for f64 { fn write_schema(mut out: str, about: str) { simple(mut out, "number", about) } }
+impl Schema for f32 { fn write_schema(mut out: str, about: str) { simple(mut out, "number", about) } }
+impl Schema for u8 { fn write_schema(mut out: str, about: str) { simple(mut out, "integer", about) } }
+impl Schema for u16 { fn write_schema(mut out: str, about: str) { simple(mut out, "integer", about) } }
+impl Schema for u32 { fn write_schema(mut out: str, about: str) { simple(mut out, "integer", about) } }
+impl Schema for u64 { fn write_schema(mut out: str, about: str) { simple(mut out, "integer", about) } }
+impl Schema for i8 { fn write_schema(mut out: str, about: str) { simple(mut out, "integer", about) } }
+impl Schema for i16 { fn write_schema(mut out: str, about: str) { simple(mut out, "integer", about) } }
+impl Schema for i32 { fn write_schema(mut out: str, about: str) { simple(mut out, "integer", about) } }
+impl Schema for i64 { fn write_schema(mut out: str, about: str) { simple(mut out, "integer", about) } }
+
+/// The field is left out of `required`.
+impl<T: Schema> Schema for Option<T> {
+    fn write_schema(mut out: str, about: str) { Schema.write_schema<T>(mut out, about) }
+}
+
+impl<T: Schema> Schema for Vec<T> {
+    fn write_schema(mut out: str, about: str) {
+        out.push("{\"type\":\"array\",\"items\":")
+        Schema.write_schema<T>(mut out, "")
+        end_schema(mut out, about, "")
+    }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let info = std.meta.def_info(s, s.target)
+        check_attrs(std.meta.def_attrs(s, s.target), "")?
+        let push = std.meta.declared_use(s, "kvasir.push_text")?
+        let close = std.meta.declared_use(s, "kvasir.end_schema")?
+        let b = std.meta.builder(s)
+        let out = std.meta.param(mut b, 0)
+        let steps: Vec<std.meta.Expr> = match info.shape {
+            .Struct { fields, .. } => {
+                if contains_itself(s) { fail refuse("", "a type that contains itself has no schema here") }
+                object(s, mut b, s.trait_def, push, out, fields)?
+            },
+            .Enum { variants, .. } => {
+                let names: Vec<str> = []
+                for v in variants {
+                    if !v.fields.is_empty() { fail refuse(v.name, "only an enum without fields has a schema") }
+                    check_attrs(v.attrs, v.name)?
+                    names.push(std.json.encode(std.meta.attr_str(v.attrs, "rename", v.name)?))
+                }
+                [text(mut b, push, out, "{\"type\":\"string\",\"enum\":[${std.text.join(names, ",")}]")]
+            },
+            _ => fail refuse("", "only a struct or an enum has a schema"),
+        }
+        // The comment of the field says what it is for here, so it goes before that of the type.
+        let about = std.meta.param(mut b, 1)
+        let own = std.meta.str_lit(mut b, info.doc.trim())
+        steps.push(std.meta.fn_call(mut b, close, [std.meta.inout_arg(out), std.meta.read_arg(about), std.meta.read_arg(own)]))
+        let body = std.meta.block_stmts(mut b, steps)
+        std.meta.emit_one(b, "write_schema", .Default, body)
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_tools(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let info = std.meta.def_info(s, s.target)
+        check_attrs(std.meta.def_attrs(s, s.target), "")?
+        let .Enum { variants, .. } = info.shape else { fail refuse("", "tools are an enum with one variant per tool") }
+        let schema = std.meta.declared_use(s, "kvasir.Schema")?
+        let push = std.meta.declared_use(s, "kvasir.push_text")?
+        let push_tool = std.meta.declared_use(s, "kvasir.push_tool")?
+        let b = std.meta.builder(s)
+        let tools = std.meta.param(mut b, 0)
+        let str_ty = std.meta.push_ty(mut b, .Str)
+        let steps: Vec<std.meta.Expr> = []
+        for v in variants {
+            if v.positional { fail refuse(v.name, "give the input names: `${v.name} { city: str }`") }
+            check_attrs(v.attrs, v.name)?
+            let name = std.meta.attr_str(v.attrs, "rename", v.name)?
+            check_name(name, v.name)?
+            if v.doc.trim().is_empty() { fail refuse(v.name, "say what the tool does in a doc comment above the variant") }
+            let (name, doc) = (std.meta.str_lit(mut b, name), std.meta.str_lit(mut b, v.doc.trim()))
+            let out = std.meta.local(mut b, "input_schema")
+            let parts = object(s, mut b, schema, push, out, v.fields)?
+            parts.push(text(mut b, push, out, "}"))
+            parts.push(std.meta.fn_call(mut b, push_tool, [
+                std.meta.inout_arg(tools), std.meta.read_arg(name), std.meta.read_arg(doc), std.meta.read_arg(out),
+            ]))
+            let (empty, all) = (std.meta.str_lit(mut b, ""), std.meta.block_stmts(mut b, parts))
+            steps.push(std.meta.let_expr(mut b, "input_schema", str_ty, empty, all))
+        }
+        let body = std.meta.block_stmts(mut b, steps)
+        std.meta.emit_one(b, "write_tools", .Default, body)
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+/// Whether a value of the target can hold another one, in however many steps. `std.meta.recursive` doesn't
+/// see one behind a `Vec`, and the schema would never end.
+priv fn contains_itself(s: std.meta.Schema) -> bool {
+    let (seen, next): (Vec<u64>, Vec<std.meta.Ty>) = ([], types_in(s, s.target))
+    loop {
+        let .Ok(ty) = try next.pop() else { return false }
+        if std.meta.is_self(s, ty) { return true }
+        // Its arguments first: `Vec` and `Option` say what they hold only there.
+        let node = std.meta.ty_node(s, ty)
+        let .Named { def, args } = node else { continue }
+        if def.id == s.target.id { return true }
+        for arg in args { next.push(arg) }
+        if seen.contains(def.id) { continue }
+        seen.push(def.id)
+        for inner in types_in(s, def) { next.push(inner) }
+    }
+}
+
+priv fn types_in(s: std.meta.Schema, def: std.meta.Def) -> Vec<std.meta.Ty> {
+    let info = std.meta.def_info(s, def)
+    let types = info.type_args.clone()
+    match info.shape {
+        .Struct { fields, .. } => for f in fields { types.push(f.ty) },
+        .Enum { variants, .. } => for v in variants { for f in v.fields { types.push(f.ty) } },
+        _ => (),
+    }
+    types
+}
+
+/// Writes an object with these fields, but not its closing brace.
+priv fn object(s: std.meta.Schema, mut b: std.meta.Builder, schema: std.meta.Def, push: std.meta.Def, out: std.meta.Expr, fields: Vec<std.meta.Field>) -> Vec<std.meta.Expr> fails { std.meta.Refused } {
+    let steps: Vec<std.meta.Expr> = []
+    let required: Vec<str> = []
+    let before = "{\"type\":\"object\",\"properties\":{"
+    for f in fields {
+        check_attrs(f.attrs, f.name)?
+        let name = std.json.encode(std.meta.attr_str(f.attrs, "rename", f.name)?)
+        steps.push(text(mut b, push, out, "$before$name:"))
+        let about = std.meta.str_lit(mut b, f.doc.trim())
+        steps.push(std.meta.trait_call_typed(mut b, schema, "write_schema", [f.ty], [std.meta.inout_arg(out), std.meta.read_arg(about)]))
+        if must_be_there(s, f)? { required.push(name.clone()) }
+        before = ","
+    }
+    let start = if fields.is_empty() { before } else { "" }
+    let needed = if required.is_empty() { "" } else { ",\"required\":[${std.text.join(required, ",")}]" }
+    steps.push(text(mut b, push, out, "$start}$needed,\"additionalProperties\":false"))
+    steps
+}
+
+/// Whether `std.Json` refuses a value without this field.
+priv fn must_be_there(s: std.meta.Schema, f: std.meta.Field) -> bool fails { std.meta.Refused } {
+    let required = f.default is .Required
+    required && std.meta.instance_item(s, f.ty, "std.Option") is .None
+        && !std.meta.attr_bool(f.attrs, "default")? && !std.meta.attr_bool(f.attrs, "omit_empty")?
+}
+
+priv fn text(mut b: std.meta.Builder, push: std.meta.Def, out: std.meta.Expr, value: str) -> std.meta.Expr {
+    let lit = std.meta.str_lit(mut b, value)
+    std.meta.fn_call(mut b, push, [std.meta.inout_arg(out), std.meta.read_arg(lit)])
+}
+
+/// The API takes letters, digits, `_` and `-`, at most 128.
+priv fn check_name(name: str, field: str) fails { std.meta.Refused } {
+    let fits = !name.is_empty() && name.len() <= 128
+    for c in std.bytes.of_str(name) {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { fits = false }
+    }
+    if !fits { fail refuse(field, "a tool's name is 1 to 128 letters, digits, `_` or `-`") }
+}
+
+/// Refuses the `@std.Json` settings that would make the names in the schema differ from those it reads.
+priv fn check_attrs(attrs: Vec<std.meta.AttrArg>, field: str) fails { std.meta.Refused } {
+    for key in ["rename_all", "rename_all_fields", "flatten", "raw", "transparent", "tag"] {
+        if std.meta.has_attr(attrs, key)? { fail refuse(field, "`@std.Json($key: ..)` isn't supported in a schema") }
+    }
+}
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
