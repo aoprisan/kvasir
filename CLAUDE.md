@@ -31,6 +31,9 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - `tools.blood`: `run_tools`, `stream_tools`, `Call`, `Output` and `Run`. The steps on `Request` are pure.
 - `mcp.blood`: `McpServer`, `Request.defer_tools`, and what the API would refuse about them. Pure.
 - `memory.blood`: `Memory`, which does what the memory tool asks for. Pure, and never the file system (ADR 0011).
+- `shell.blood`: `Shell`, the bash tool. The only code that starts a program (ADR 0014).
+- `editor.blood`: `Editor`, the text editor tool, in one directory. The only code that touches files.
+- `approval.blood`: `Approval`, what a program says to a command or an edit.
 - `compact.blood`: `Claude.compact`, `make_room` for the tool loop, `ClearTools`, and what a summary costs (ADR 0013).
 - `schema.blood`: the derives `Tools` and `Schema`, which write JSON Schema. `std.Json` reads the values.
 - `tools/refusals.sh`: tools that must not compile, and the message for each. A new refusal gets a case there.
@@ -50,6 +53,7 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - A refusal is an answer with status 200, not an error. Examples check for it.
 - A tool call that may be cut off never runs. `Request.reply` sees to it (ADR 0009).
 - Tool input comes from a model. Bad input becomes an error result for the model, never a trap.
+- Nothing that Claude asks for on this machine happens before `approve` says `Yes`, and commands don't get the key.
 - Never put the key, a request or an answer in an error or a log.
 - Blood's own TLS and cryptography are unaudited. The README must keep saying so.
 

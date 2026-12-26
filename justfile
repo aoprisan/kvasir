@@ -42,6 +42,10 @@ story *args:
 notes *args:
     blood run notes.main -- "$@"
 
+# Claude works in a directory, KVASIR_DIR or this one, and asks before each step; needs ANTHROPIC_API_KEY and costs a little
+code *args:
+    blood run code.main -- "$@"
+
 # Reviews read into a struct, from a file and in a batch; needs ANTHROPIC_API_KEY, costs a little, can take minutes
 review:
     blood run review.main

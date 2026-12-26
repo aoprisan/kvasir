@@ -1,0 +1,198 @@
+namespace kvasir
+
+/// What Claude reads after a command, with "!" before an error.
+priv fn edited(editor: Editor, input: str) -> str needs { std.sys.Fs } {
+    let output = editor.run(Call { id: "t", name: "str_replace_based_edit_tool", input: input.clone() }) { _ => .Yes }
+    "${if output.is_error { "!" } else { "" }}${output.content}"
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "a file from the first look to the last" {
+    provide { std.sys.MemFs } {
+        put("/work/a.txt", "one\ntwo\n")?
+        put("/work/src/deep/er/x", "")?
+        put("/work/.git/config", "")?
+        put("/work/node_modules/m", "")?
+        let editor = Editor.new("/work")?
+        let steps: Vec<(str, str)> = [
+            (r#"{"command":"view","path":"."}"#, "Here're the files and directories up to 2 levels deep in ., excluding hidden items and node_modules:\na.txt\nsrc/\nsrc/deep/"),
+            (r#"{"command":"view","path":"/work/src/"}"#, "Here're the files and directories up to 2 levels deep in src, excluding hidden items and node_modules:\nsrc/deep/\nsrc/deep/er/"),
+            (r#"{"command":"view","path":"a.txt"}"#, "Here's the content of a.txt with line numbers:\n     1\tone\n     2\ttwo"),
+            (r#"{"command":"view","path":"/work/a.txt","view_range":[2,-1]}"#, "Here's the content of a.txt with line numbers:\n     2\ttwo"),
+            (r#"{"command":"str_replace","path":"a.txt","old_str":"two","new_str":"2"}"#, "The file has been edited.\n     1\tone\n     2\t2"),
+            (r#"{"command":"insert","path":"a.txt","insert_line":1,"insert_text":"1.5"}"#, "The file a.txt has been edited."),
+            (r#"{"command":"create","path":"new/dir/b.txt","file_text":"b"}"#, "File created successfully at: new/dir/b.txt"),
+            (r#"{"command":"create","path":"new/dir/b.txt","file_text":"c"}"#, "The file new/dir/b.txt was replaced."),
+        ]
+        for (input, says) in steps { assert edited(editor, input) == says }
+        assert std.sys.Fs.read_text("/work/a.txt")? == "one\n1.5\n2\n"
+        assert std.sys.Fs.read_text("/work/new/dir/b.txt")? == "c"
+    }
+}
+
+test "approve sees what will happen, and a no changes nothing" {
+    provide { std.sys.MemFs } {
+        put("/work/a", "x\n")?
+        let editor = Editor.new("/work")?
+        let cases: Vec<(str, Edit)> = [
+            (r#"{"command":"view","path":"a"}"#, .View { path: "a" }),
+            (r#"{"command":"view","path":""}"#, .View { path: "." }),
+            (r#"{"command":"create","path":"./b","file_text":"t"}"#, .Create { path: "b", text: "t" }),
+            (r#"{"command":"create","path":"a","file_text":"t"}"#, .Change { path: "a", before: "x\n", after: "t" }),
+            (r#"{"command":"str_replace","path":"a","old_str":"x"}"#, .Change { path: "a", before: "x\n", after: "\n" }),
+            (r#"{"command":"insert","path":"a","insert_line":0,"insert_text":"w"}"#, .Change { path: "a", before: "x\n", after: "w\nx\n" }),
+        ]
+        for (input, edit) in cases {
+            let seen: Vec<Edit> = []
+            let output = editor.run(Call { id: "t", name: "str_replace_based_edit_tool", input: input.clone() }) { asked =>
+                seen.push(asked.clone())
+                .No { why: "" }
+            }
+            assert output == Output.error("This was not allowed, and nothing was done.")
+            assert seen.len() == 1 && seen[0] == edit
+        }
+        assert std.sys.Fs.read_text("/work/a")? == "x\n"
+        assert !std.sys.Fs.exists("/work/b")?
+    }
+}
+
+test "no path leads out of the directory" {
+    provide { std.sys.MemFs } {
+        put("/work/a", "x")?
+        put("/workshop/a", "x")?
+        put("/secret", "x")?
+        let editor = Editor.new("/work/")?
+        for path in ["/", "/secret", "../secret", "/work/../secret", "/workshop/a", "../workshop/a", "..", "/etc/new"] {
+            let quoted = std.json.encode(path)
+            for input in [
+                "{\"command\":\"view\",\"path\":$quoted}", "{\"command\":\"create\",\"path\":$quoted,\"file_text\":\"y\"}",
+                "{\"command\":\"str_replace\",\"path\":$quoted,\"old_str\":\"x\"}", "{\"command\":\"insert\",\"path\":$quoted,\"insert_line\":0,\"insert_text\":\"y\"}",
+            ] { assert edited(editor, input).contains("is outside of the directory of this tool") }
+        }
+        assert std.sys.Fs.read_text("/secret")? == "x" && std.sys.Fs.read_text("/workshop/a")? == "x"
+        assert !std.sys.Fs.exists("/etc/new")?
+        assert (try Editor.new("/nowhere")) is .Err(.Setup { .. })
+        assert (try Editor.new("/work/a")) is .Err(.Setup { .. })
+    }
+}
+
+test "what can't be done is explained, and approve isn't asked" {
+    provide { std.sys.MemFs } {
+        put("/work/a", "x x\n")?
+        put("/work/d/b", "")?
+        std.sys.Fs.write("/work/bin", [255u8, 0u8])?
+        put("/work/big", "0123456789a")?
+        let editor = Editor.new("/work")?
+        editor.max_file_bytes = 10
+        for (input, says) in [
+            ("{}", "command"),
+            ("[]", "the input doesn't fit"),
+            (r#"{"command":"look","path":"a"}"#, "there is no command `look`"),
+            (r#"{"command":"view"}"#, "`path` is missing"),
+            (r#"{"command":"view","path":"z"}"#, "File not found: z"),
+            (r#"{"command":"view","path":"a\nb"}"#, "control characters"),
+            (r#"{"command":"create","path":"z"}"#, "`file_text` is missing"),
+            (r#"{"command":"create","path":"z","file_text":"0123456789a"}"#, "a file of 11 bytes, and the most is 10"),
+            (r#"{"command":"create","path":"d","file_text":""}"#, "d is a directory"),
+            (r#"{"command":"create","path":"a/z","file_text":""}"#, "is a file, not a directory"),
+            (r#"{"command":"create","path":"bin","file_text":""}"#, "bin is not a text file"),
+            (r#"{"command":"str_replace","path":"z","old_str":"x"}"#, "File not found: z"),
+            (r#"{"command":"str_replace","path":"a","old_str":"x"}"#, "Multiple occurrences of old_str `x` in lines: 1."),
+            (r#"{"command":"str_replace","path":"a","old_str":"q"}"#, "did not appear verbatim in a."),
+            (r#"{"command":"str_replace","path":"a","old_str":"x x","new_str":"0123456789"}"#, "the most is 10"),
+            (r#"{"command":"str_replace","path":"big","old_str":"0"}"#, "big has 11 bytes, and the most is 10"),
+            (r#"{"command":"insert","path":"a","insert_line":2,"insert_text":"y"}"#, "within the range of lines of the file: [0, 1]"),
+            (r#"{"command":"insert","path":"a","insert_line":-1,"insert_text":"y"}"#, "parameter: -1."),
+            (r#"{"command":"insert","path":"a","insert_text":"y"}"#, "`insert_line` is missing"),
+        ] {
+            let asked = false
+            let output = editor.run(Call { id: "t", name: "str_replace_based_edit_tool", input: input.clone() }) { _ =>
+                asked = true
+                .Yes
+            }
+            assert output.is_error && output.content.contains(says) && !asked
+        }
+        assert std.sys.Fs.read_text("/work/a")? == "x x\n"
+        for (input, says) in [(r#"{"command":"view","path":"bin"}"#, "not a text file"), (r#"{"command":"view","path":"big"}"#, "big has 11 bytes"), (r#"{"command":"view","path":"a","view_range":[2,3]}"#, "Invalid `view_range`")] {
+            let answer = edited(editor, input)
+            assert answer.starts_with("!") && answer.contains(says)
+        }
+        assert editor.run(Call { id: "t", name: "bash", input: "{}" }, { _ => .Yes }).is_error
+    }
+}
+
+test "a file that changed while someone was thinking is not overwritten" {
+    provide { std.sys.MemFs } {
+        put("/work/a", "x\n")?
+        let editor = Editor.new("/work")?
+        for (input, path) in [(r#"{"command":"str_replace","path":"a","old_str":"x","new_str":"y"}"#, "/work/a"), (r#"{"command":"create","path":"b","file_text":"y"}"#, "/work/b")] {
+            let output = try { editor.run(Call { id: "t", name: "str_replace_based_edit_tool", input: input.clone() }) { _ =>
+                put(path, "theirs")?
+                .Yes
+            }? } catch { std.sys.IoError { .. } => Output.error("") }
+            assert output.is_error && output.content.contains("was changed by someone else in the meantime")
+            assert std.sys.Fs.read_text(path)? == "theirs"
+        }
+    }
+}
+
+test "line breaks stay as they are in the file" {
+    let cases: Vec<(str, i64, str, str)> = [
+        ("", 0, "a", "a"), ("a", 1, "b", "a\nb"), ("a\nb", 0, "0", "0\na\nb"), ("a\nb", 1, "x\n", "a\nx\nb"), ("a\n", 1, "b", "a\nb"), ("a\n", 1, "b\n", "a\nb\n"),
+        ("a\r\nb\r\n", 1, "x\r\n", "a\r\nx\r\nb\r\n"), ("a\r\nb", 2, "x", "a\r\nb\r\nx"), ("a", 0, "", "a"),
+    ]
+    for (text, line, added, result) in cases { assert insert_after(text, line, added)? == result }
+    provide { std.sys.MemFs } {
+        put("/w/dos", "a\r\nb\r\nc\r\n")?
+        put("/w/mixed", "a\r\nb\nc\n")?
+        let editor = Editor.new("/w")?
+        for file in ["dos", "mixed"] {
+            assert edited(editor, "{\"command\":\"str_replace\",\"path\":\"$file\",\"old_str\":\"b\\nc\",\"new_str\":\"1\\n2\"}").starts_with("The file has been edited.")
+        }
+        assert std.sys.Fs.read_text("/w/dos")? == "a\r\n1\r\n2\r\n"
+        assert std.sys.Fs.read_text("/w/mixed")? == "a\r\n1\n2\n"
+    }
+}
+
+test "the tools as the API wants them" {
+    provide { std.sys.MemFs } {
+        put("/w/a", "")?
+        let request = Request.new("m", 1)
+        request.server_tools = [Editor.new("/w")?.tool(), .TextEditor { max_characters: .None }, .Bash]
+        assert request.to_json().contains(r#"[{"type":"text_editor_20250728","name":"str_replace_based_edit_tool","max_characters":16000},{"type":"text_editor_20250728","name":"str_replace_based_edit_tool"},{"type":"bash_20250124","name":"bash"}]"#)
+    }
+}
+
+test "a link doesn't lead out of the directory, and a change keeps the permissions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = std.test.TempDir.with_prefix("kvasir")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        put("$root/out/secret", "x")?
+        put("$root/in/run.sh", "echo a\n")?
+        let editor = Editor.new("$root/in")?
+        std.sys.Fs.symlink("$root/out", "$root/in/dir")?
+        std.sys.Fs.symlink("../out/secret", "$root/in/file")?
+        std.sys.Fs.symlink("../out/new", "$root/in/dangling")?
+        std.sys.Fs.symlink("run.sh", "$root/in/fine")?
+        for path in ["dir", "dir/secret", "dir/new", "file", "dangling", "dir/../secret"] {
+            for input in ["{\"command\":\"view\",\"path\":\"$path\"}", "{\"command\":\"create\",\"path\":\"$path\",\"file_text\":\"y\"}"] {
+                assert edited(editor, input).contains("is outside of the directory of this tool")
+            }
+        }
+        assert std.sys.Fs.read_text("$root/out/secret")? == "x" && std.sys.Fs.list("$root/out")?.len() == 1
+        assert edited(editor, r#"{"command":"view","path":"."}"#).ends_with("\ndangling (a link)\ndir (a link)\nfile (a link)\nfine (a link)\nrun.sh")
+        let _ = std.sys.Process.run(std.sys.Command { args: ["755", "$root/in/run.sh"], ..std.sys.command("chmod") })?
+        assert edited(editor, r#"{"command":"str_replace","path":"fine","old_str":"a","new_str":"b"}"#).starts_with("The file has been edited.")
+        assert std.sys.Fs.read_text("$root/in/run.sh")? == "echo b\n"
+        assert std.sys.Fs.stat("$root/in/run.sh")?.mode.to_u64() % 512 == 493
+        assert std.sys.Fs.lstat("$root/in/fine")?.kind == .Symlink
+        // Neither a pipe nor a device can hold up the program.
+        let _ = std.sys.Process.run(std.sys.Command { args: ["$root/in/pipe"], ..std.sys.command("mkfifo") })?
+        assert edited(editor, r#"{"command":"view","path":"pipe"}"#) == "!Error: pipe is not a regular file"
+    }
+}

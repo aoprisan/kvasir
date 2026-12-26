@@ -13,6 +13,7 @@ The first version, for Blood 0.0.23 and version 2026-10-21 of the Claude API.
 - Remote MCP servers: `Request.mcp_servers`, `Message.mcp_tools`.
 - Tools that Claude searches for: `Request.defer_tools`, `Tool.deferred`, `ServerTool.ToolSearch`, `Part.ToolReference`.
 - The memory tool: `Memory`, `ServerTool.Memory`, and `examples/notes.blood`.
+- The bash and text editor tools: `Shell`, `Editor` and `examples/code.blood`. Your program approves each step.
 - Long conversations: `Claude.compact`, `Limits.compact_above`, `Message.context_tokens`, `Request.clear_tools` and `Request.keep_thinking`.
 - Two tools with the same name are refused before sending.
 - Calls at the same time: `Claude.run_tools_at_once`, `Request.run_calls_at_once`.

@@ -1,0 +1,76 @@
+/// Claude works in a directory: it reads and changes files and runs commands, and asks before each step.
+/// The directory is KVASIR_DIR, or the one you are in. Needs ANTHROPIC_API_KEY: `just code "Why does the test fail?"`.
+///
+/// A command isn't held in that directory. Read it before you say yes, or run this in a container.
+namespace code
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let text = if args.is_empty() { "What is in this directory?" } else { args[0].clone() }
+        // Plain HTTP only to this machine, for tools/fake_claude.py.
+        let local = (std.sys.Env.var("ANTHROPIC_BASE_URL") ?? "").starts_with("http://127.0.0.1:")
+        let config = http.ClientFetchConfig { allow_http: local, allow_private_ips: local }
+        provide { http.DnsLookup, http.ClientFetch(config) } {
+            try {
+                work(text)?
+                0
+            } catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("code: can't read or write $path")
+                    1
+                },
+                error => {
+                    std.sys.Stdio.eprintln("kvasir: $error")
+                    1
+                },
+            }
+        }
+    }
+}
+
+fn work(text: str) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { kvasir.Error, std.sys.IoError } {
+    let claude = kvasir.Claude.from_env()?
+    let dir = std.sys.Env.var("KVASIR_DIR") ?? "."
+    let editor = kvasir.Editor.new(dir)?
+    let shell = kvasir.Shell.new(dir)
+    defer kvasir.Shell.close(move shell)
+    let request = kvasir.Request.new(std.sys.Env.var("KVASIR_MODEL") ?? "claude-haiku-5-5", 4096)
+    request.server_tools = [editor.tool(), .Bash]
+    request.user(text)
+    let run = claude.run_tools(mut request) { call =>
+        if call.name == "bash" {
+            shell.run(call) { command => ask("Run", command)? }?
+        } else {
+            editor.run(call) { edit =>
+                match edit {
+                    .View { path } => ask("Show Claude", path)?,
+                    .Create { path, text } => ask("Create ${plain(path)} with", text)?,
+                    .Change { path, after, .. } => ask("Change ${plain(path)} to", after)?,
+                }
+            }?
+        }
+    }?
+    if run.message.is_refusal() { return std.sys.Stdio.write_out("Claude declined to answer.\n")? }
+    std.sys.Stdio.write_out("${plain(run.message.text())}\n")?
+}
+
+/// Only "y" is a yes, and the end of the input is a no.
+fn ask(what: str, text: str) -> kvasir.Approval needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$what:\n${plain(text)}\n[y/N] ")?
+    let line = std.bytes.Bytes.new()
+    while line.len() < 100 && std.sys.Stdio.read_in_max(mut line, 1)? > 0 { if line.byte(line.len() - 1) == 10 { break } }
+    std.sys.Stdio.write_out("\n")?
+    if std.bytes.Bytes.into_str_lossy(move line).trim() == "y" { .Yes } else { .No { why: "The user said no." } }
+}
+
+/// What Claude wrote could otherwise move the cursor and hide a part of itself.
+fn plain(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        // Control characters, and the ones that change the direction of writing.
+        let odd = (c < 32 && c != 10) || (c >= 127 && c < 160) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+        if odd { out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}") } else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}

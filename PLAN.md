@@ -14,11 +14,11 @@ Milestones 1 to 7 are done and tested against a fake server. Nothing has been ru
 7. **Other endpoints.** Done: ADR 0007. Count tokens, models, batches with their results one by one, files.
 8. **Hardening.** Done: ADR 0009. The code was reviewed for what a broken server, a hostile file or an unusual answer can do to a program.
 9. **Release.** README and `CHANGELOG.md` are done, for the tag `v0.1.0`. Still to do:
-   - run `just example`, `just story` and `just review` against the real API, and correct what differs in `v0.1.1`;
+   - run `just example`, `just story`, `just notes`, `just code` and `just review` against the real API, and correct what differs in `v0.1.1`;
    - the awesome-blood lists.
 
-10. **More tools.** Done: MCP servers and tool search (ADR 0010), the memory tool (ADR 0011), calls at the same time (ADR 0012), and keeping long conversations small (ADR 0013). A summary that keeps the last turns, or that is written in the background, is left for later.
+10. **More tools.** Done: MCP servers and tool search (ADR 0010), the memory tool (ADR 0011), calls at the same time (ADR 0012), keeping long conversations small (ADR 0013), and the bash and text editor tools (ADR 0014). A summary that keeps the last turns, or that is written in the background, is left for later.
 
-Left for later: `speed`, and the bash and editor tools. They work through `extra` and `ServerTool.Raw`.
+Left for later: `speed`, which works through `extra`.
 
 Out of scope: other providers, an agent framework, Claude Code.

@@ -76,6 +76,20 @@ With tools of your own as well, send only the calls named `memory` there: `if ca
 
 Keep one memory for each user, since Claude trusts what it finds there. [`examples/notes.blood`](examples/notes.blood) keeps them in a file.
 
+Claude can also work on this machine, with files and with a shell. Nothing happens before your function says `.Yes` to it:
+
+```blood
+let editor = kvasir.Editor.new("work")?
+let shell = kvasir.Shell.new("work")
+defer kvasir.Shell.close(move shell)
+request.server_tools = [editor.tool(), .Bash]
+let run = claude.run_tools(mut request) { call =>
+    if call.name == "bash" { shell.run(call) { command => ask_me(command) } } else { editor.run(call) { edit => ask_me_about(edit) } }
+}?
+```
+
+The editor stays in its directory. **The shell doesn't: a command can do all that your user can do**, and Claude can be talked into one by a file it reads. Run it in a container or a virtual machine. [`examples/code.blood`](examples/code.blood) asks on the terminal before each step.
+
 Answers can be a type of your own, too:
 
 ```blood
@@ -122,7 +136,7 @@ Package {
 
 ## Work on it
 
-In a new clone, run `just setup` first. `just ci` checks and tests, also that wrong tools don't compile. `just e2e` runs the examples against a fake server on your machine. `just example "a question"`, `just story "a question"`, `just notes "a question"` and `just review` ask the real API and need `ANTHROPIC_API_KEY`; set `KVASIR_MODEL` for another model. GitHub runs `just ci`, `just lint` and `just e2e` on every push. The plan is in [PLAN.md](PLAN.md).
+In a new clone, run `just setup` first. `just ci` checks and tests, also that wrong tools don't compile. `just e2e` runs the examples against a fake server on your machine. `just example "a question"`, `just story "a question"`, `just notes "a question"`, `just code "a task"` and `just review` ask the real API and need `ANTHROPIC_API_KEY`; set `KVASIR_MODEL` for another model. GitHub runs `just ci`, `just lint` and `just e2e` on every push. The plan is in [PLAN.md](PLAN.md).
 
 In the Norse myth, Kvasir was so wise that no question could stump him. Dwarves killed him and brewed his blood into the mead of poetry.
 

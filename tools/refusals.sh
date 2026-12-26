@@ -96,5 +96,21 @@ $at_once fails { Bad } {
 }
 CODE
 
+# A shell that nobody closes would live on after the program is done with it.
+shell='fn case(call: kvasir.Call) needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random }'
+expect shell 'ok: check' <<CODE
+$shell {
+    let shell = kvasir.Shell.new("/")
+    defer kvasir.Shell.close(move shell)
+    let _ = shell.run(call) { _ => .Yes }
+}
+CODE
+expect shell-left-open 'must be consumed before scope exit' <<CODE
+$shell {
+    let shell = kvasir.Shell.new("/")
+    let _ = shell.run(call) { _ => .Yes }
+}
+CODE
+
 [ "$failed" = 0 ] || exit 1
 echo "refusals: ok"

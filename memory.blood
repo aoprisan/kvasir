@@ -171,7 +171,7 @@ priv fn Memory.fits(memory: Memory, text: str) fails { No } {
 }
 
 priv fn Memory.view(memory: Memory, path: str, range: Option<Vec<i64>>) -> str fails { No } {
-    if memory.find(path) is .Some(at) { return view_file(memory.files[at], range)? }
+    if memory.find(path) is .Some(at) { return view_text(path, memory.files[at].text, range, VIEW_MAX_BYTES)? }
     if !memory.has(path) { fail No { why: "The path $path does not exist. Please provide a valid path." } }
     let sizes: Vec<(str, u64)> = [(path.clone(), 0)]
     for file in memory.files {
@@ -203,10 +203,11 @@ priv fn size(bytes: u64) -> str {
     "${tenths / 10}.${tenths % 10}$name"
 }
 
-priv fn view_file(file: MemoryFile, range: Option<Vec<i64>>) -> str fails { No } {
-    let lines = lines_of(file.text)
+/// With line numbers, and `room` bytes at most. `name` is what Claude calls the file.
+priv fn view_text(name: str, text: str, range: Option<Vec<i64>>, room: u64) -> str fails { No } {
+    let lines = lines_of(text)
     let count = lines.len()
-    if count > 999_999 { fail No { why: "File ${file.path} exceeds maximum line limit of 999,999 lines." } }
+    if count > 999_999 { fail No { why: "File $name exceeds maximum line limit of 999,999 lines." } }
     let from: u64 = 1
     let to = count
     if range is .Some(ends) {
@@ -215,18 +216,18 @@ priv fn view_file(file: MemoryFile, range: Option<Vec<i64>>) -> str fails { No }
         from = ends[0].to_u64()
         if ends[1] != -1 { to = std.num.min(ends[1].to_u64(), count) }
     }
-    let out = "Here's the content of ${file.path} with line numbers:"
-    let room = VIEW_MAX_BYTES
+    let out = "Here's the content of $name with line numbers:"
+    let left = room
     for n in from..to + 1 {
         let line = lines[n - 1]
-        if line.len() + 8 > room {
+        if line.len() + 8 > left {
             // A single long line would otherwise never be seen at all.
-            if n == from { out.push("\n${numbered(n, line[0..line.floor_char_boundary(room)])}") }
+            if n == from { out.push("\n${numbered(n, line[0..line.floor_char_boundary(left)])}") }
             let next = if n == from { n + 1 } else { n }
             out.push("\n(cut off here: the file has $count lines${if next <= count { ", go on with view_range [$next, -1]" } else { "" }})")
             break
         }
-        room -= line.len() + 8
+        left -= line.len() + 8
         out.push("\n${numbered(n, line)}")
     }
     out
@@ -247,8 +248,15 @@ priv fn numbered(n: u64, line: str) -> str {
 
 priv fn Memory.replace(mut memory: Memory, path: str, old: str, new: str) -> str fails { No } {
     let .Some(at) = memory.find(path) else { fail No { why: "Error: The path $path does not exist. Please provide a valid path." } }
+    let (changed, near) = replace_once(path, memory.files[at].text, old, new)?
+    memory.fits(changed)?
+    memory.files[at].text = changed
+    "The memory file has been edited.$near"
+}
+
+/// The text with `new` in place of `old`, which has to be there exactly once, and the lines around it.
+priv fn replace_once(path: str, text: str, old: str, new: str) -> (str, str) fails { No } {
     if old.is_empty() { fail No { why: "Error: `old_str` is empty" } }
-    let text = memory.files[at].text.clone()
     let places = places_of(text, old)
     if places.is_empty() { fail No { why: "No replacement was performed, old_str `$old` did not appear verbatim in $path." } }
     if places.len() > 1 {
@@ -261,18 +269,16 @@ priv fn Memory.replace(mut memory: Memory, path: str, old: str, new: str) -> str
     }
     let start = places[0]
     let changed = "${text[0..start]}$new${text[start + old.len()..text.len()]}"
-    memory.fits(changed)?
-    memory.files[at].text = changed.clone()
     let first = line_at(changed, start)
     let last = first + std.text.count(new, "\n")
     let lines = lines_of(changed)
-    let out = "The memory file has been edited."
+    let out = ""
     for n in std.u64.saturating_sub(first, 3)..std.num.min(last + 3, lines.len()) {
         // What was written just now, Claude knows. The snippet is for finding the place.
         if out.len() > 2_000 { break }
         out.push("\n${numbered(n + 1, lines[n])}")
     }
-    out
+    (changed, out)
 }
 
 /// Where `needle` begins, also where it overlaps with itself.
@@ -296,7 +302,7 @@ priv fn Memory.insert(mut memory: Memory, path: str, line: i64, text: str) -> st
     let .Some(at) = memory.find(path) else { fail No { why: "Error: The path $path does not exist" } }
     let lines = lines_of(memory.files[at].text)
     if line < 0 || line.to_u64() > lines.len() {
-        fail No { why: "Error: Invalid `insert_line` parameter: $line. It should be within the range of lines of the file: [0, ${lines.len()}]" }
+        fail wrong_line(line, lines.len())
     }
     // Whole lines, or the new text would end up in the middle of an old one.
     let out = ""
@@ -310,6 +316,10 @@ priv fn Memory.insert(mut memory: Memory, path: str, line: i64, text: str) -> st
     memory.fits(out)?
     memory.files[at].text = out
     "The file $path has been edited."
+}
+
+priv fn wrong_line(line: i64, count: u64) -> No {
+    No { why: "Error: Invalid `insert_line` parameter: $line. It should be within the range of lines of the file: [0, $count]" }
 }
 
 priv fn needed(value: Option<str>, name: str) -> str fails { No } {

@@ -2,7 +2,7 @@
 # Builds the examples and runs them against fake_claude.py. The chat is once answered, once refused, and
 # once refused at first and answered on the retry. The story has to show its first piece while the server
 # still holds back the rest. The review goes through files, typed answers and a batch.
-# The notes are written in one run and read in the next.
+# The notes are written in one run and read in the next. The code example has to ask before each step.
 set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
@@ -16,6 +16,7 @@ blood build chat.main -o "$tmp/example"
 blood build story.main -o "$tmp/story"
 blood build review.main -o "$tmp/review"
 blood build notes.main -o "$tmp/notes"
+blood build code.main -o "$tmp/code"
 sleep 1
 export NO_PROXY=127.0.0.1 ANTHROPIC_API_KEY=test
 ANTHROPIC_BASE_URL=http://127.0.0.1:8097 "$tmp/example" > "$tmp/out"
@@ -53,4 +54,14 @@ grep -q 'I remember: likes tea' "$tmp/out"
 echo '{"/memories/tea' > "$KVASIR_NOTES"
 if ANTHROPIC_BASE_URL=http://127.0.0.1:8097 "$tmp/notes" 2> "$tmp/err"; then echo "the broken notes were not reported"; exit 1; fi
 grep -q '{"/memories/tea' "$KVASIR_NOTES"
+# Claude writes a script and runs it, but only after a yes to each, and nothing without one.
+mkdir "$tmp/work"
+export KVASIR_DIR="$tmp/work"
+if ! ANTHROPIC_BASE_URL=http://127.0.0.1:8097 "$tmp/code" "Greet me" < /dev/null > "$tmp/out"; then cat "$tmp/out"; exit 1; fi
+grep -q 'I stopped: This was not allowed' "$tmp/out"
+[ -z "$(ls "$tmp/work")" ]
+printf 'y\ny\n' | ANTHROPIC_BASE_URL=http://127.0.0.1:8097 "$tmp/code" "Greet me" > "$tmp/out"
+cat -v "$tmp/out"
+grep -q 'It says: hello from' "$tmp/out"
+grep -qF 'sh hello.sh \u{1b}[8mbash' "$tmp/out"
 echo "e2e: ok"

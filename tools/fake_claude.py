@@ -93,6 +93,8 @@ class Fake(BaseHTTPRequestHandler):
                 content, stop = [{"type": "text", "text": '{"stars":5,"liked":["the bread"]}'}], "end_turn"
             elif {"type": "memory_20250818", "name": "memory"} in body.get("tools", []):
                 content, stop = self.notes(turns)
+            elif {"type": "bash_20250124", "name": "bash"} in body.get("tools", []):
+                content, stop = self.code(turns)
             elif len(turns) == 1:
                 content, stop = CALL, "tool_use"
             else:
@@ -127,6 +129,19 @@ class Fake(BaseHTTPRequestHandler):
         if "created" in result["content"]:
             return [{"type": "text", "text": "Noted."}], "end_turn"
         return ask(command="create", path="/memories/tea.txt", file_text="likes tea\n")
+
+    def code(self, turns):
+        """Writes a script and runs it, and says how that went."""
+        def ask(name, **order):
+            return [{"type": "tool_use", "id": f"toolu_{len(turns)}", "name": name, "input": order}], "tool_use"
+        if len(turns) == 1:
+            return ask("str_replace_based_edit_tool", command="create", path="hello.sh", file_text="echo hello from $1\n")
+        result = turns[-1]["content"][0]
+        if result["is_error"]:
+            return [{"type": "text", "text": "I stopped: " + result["content"]}], "end_turn"
+        if "created" in result["content"]:
+            return ask("bash", command="sh hello.sh \x1b[8mbash")
+        return [{"type": "text", "text": "It says: " + result["content"]}], "end_turn"
 
     def stream(self, model):
         self.send_response(200)
