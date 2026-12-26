@@ -12,9 +12,8 @@ Milestones 1 to 7 are done and tested against a fake server. Nothing has been ru
 5. **The rest of a request.** Done: ADR 0006.
 6. **The rules of 2026-10-21.** Done: `rules.blood`.
 7. **Other endpoints.** Done: ADR 0007. Count tokens, models, batches with their results one by one, files.
-8. **Release.** README and `CHANGELOG.md` are ready. Still to do, in this order:
-   - run `just example`, `just story` and `just review` against the real API, and correct what differs;
-   - tag `v0.1.0`, and put its commit in the install section of the README;
+8. **Release.** README and `CHANGELOG.md` are done, for the tag `v0.1.0`. Still to do:
+   - run `just example`, `just story` and `just review` against the real API, and correct what differs in `v0.1.1`;
    - the awesome-blood lists.
 
 Left for later: `speed`, MCP servers, tools that Claude searches for, and the memory, bash and editor tools. They work through `extra` and `ServerTool.Raw`.
