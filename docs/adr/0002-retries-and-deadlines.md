@@ -6,10 +6,10 @@
 
 **Decision.**
 
-- Our own loop in `Claude.create_by`. `Retry.wait_ms` does the arithmetic: error, retries so far and time left in, wait or "give up" out. It has no clock, so it is tested with plain values, and the loop with `std.sys.Clock.Test`.
+- Our own loop in `Claude.create_by`. `Retry.wait` does the arithmetic: error, retries so far and time left in, wait or "give up" out. It has no clock, so it is tested with plain values, and the loop with `std.sys.Clock.Test`.
 - `Deadline` holds a moment, not a length. The tool loop and streams can then share one over many requests.
-- `create` has no deadline, `create_by` takes one. Each try gets the shorter of `timeout_ms` and the time left.
-- If the wait would use up the time left, the last error is reported at once: it says more than "timed out", and `wait_ms` in it tells the caller when to come back.
+- `create` has no deadline, `create_by` takes one. Each try gets the shorter of `timeout` and the time left.
+- If the wait would use up the time left, the last error is reported at once: it says more than "timed out", and `wait` in it tells the caller when to come back.
 - What can't come out differently isn't retried. A bad URL or plain HTTP is `Setup`, an answer we can't read is `Garbled`, and `Cancelled` is new.
 
 **Consequences.**
@@ -17,4 +17,4 @@
 - `create` now also `needs { std.sys.Clock }`.
 - A try that timed out may still have been answered, and billed, on the server. We retry it anyway, as the Rust client does. `Retry { max: 0 }` turns that off.
 - Waits have no random part (`docs/wire.md` lists none), so many clients that fail together also come back together.
-- The server's `retry-after` is followed up to 60 s (`Retry.asked_cap_ms`). If it asks for more, the error is reported at once with that wait in it, so `create` never blocks for hours. The Rust client has no such limit.
+- The server's `retry-after` is followed up to 60 s (`Retry.asked_cap`). If it asks for more, the error is reported at once with that wait in it, so `create` never blocks for hours. The Rust client has no such limit.

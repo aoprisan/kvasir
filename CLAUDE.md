@@ -23,7 +23,8 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - `request.blood`: `Request`, `Turn`, `Part`, `Tool`, and their JSON. Pure.
 - `message.blood`: `Message`, `Received`, `Block`, and how they are read. Pure.
 - `client.blood`: `Claude`, `create`, and the only code that touches `http.Client`.
-- `retry.blood`: `Retry` and `Deadline`. `Retry.wait_ms` decides whether and how long to wait, and is pure.
+- `retry.blood`: `Retry` and `Deadline`. `Retry.wait` decides whether and how long to wait, and is pure.
+- `span.blood`: arithmetic with `std.time.Duration`, and the only raw nanoseconds.
 - `stream.blood`: `Event` and `Reader`, which turns bytes into events and a `Message`. Pure.
 - `tools.blood`: `run_tools`, `Call`, `Output` and `Run`. The steps on `Request` are pure.
 - `schema.blood`: the derives `Tools` and `Schema`, which write JSON Schema. `std.Json` reads the values.

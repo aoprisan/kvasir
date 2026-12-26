@@ -26,7 +26,7 @@ pub struct Failure {
     pub message: str
     pub request_id: Option<str>
     /// How long the server asks us to wait.
-    pub wait_ms: Option<u64> = .None
+    pub wait: Option<std.time.Duration> = .None
     /// The server's own word on trying again, from `x-should-retry`.
     pub should_retry: Option<bool> = .None
 }

@@ -175,7 +175,7 @@ test "after a handler fails, no call runs twice, also with a new question in bet
 test "an error in the middle leaves a request that can go again, and the deadline is for the whole loop" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([answer("tool_use", TWO_CALLS), answer("end_turn", TEXT)]) } {
         let request = greeting()
-        let limits = Limits { deadline: Deadline.within(1_000) }
+        let limits = Limits { deadline: Deadline.within(ms(1_000)) }
         let result = try Claude.new("k").run_tools_by(mut request, limits) { _ =>
             std.sys.Clock.sleep(std.time.millis(600))
             Output.text("slow")

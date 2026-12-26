@@ -1,4 +1,4 @@
-/// When to try again, and when to stop. `Retry.wait_ms` holds all the arithmetic and is pure.
+/// When to try again, and when to stop. `Retry.wait` holds all the arithmetic and is pure.
 namespace kvasir
 
 /// How often to try again after an error that can pass, and how long to wait before it.
@@ -7,57 +7,55 @@ pub struct Retry {
     /// Tries after the first one; 0 turns retries off.
     pub max: u32 = 2
     /// The wait before the first retry. It doubles for each one after that.
-    pub first_ms: u64 = 500
+    pub first: std.time.Duration = std.time.millis(500)
     /// The longest wait we choose ourselves.
-    pub cap_ms: u64 = 8_000
+    pub cap: std.time.Duration = std.time.seconds(8)
     /// The longest wait we accept from the server. If it asks for more, the error is reported at once, with
-    /// that wait in `Failure.wait_ms`.
-    pub asked_cap_ms: u64 = 60_000
+    /// that wait in `Failure.wait`.
+    pub asked_cap: std.time.Duration = std.time.seconds(60)
 }
 
 /// How long to wait before trying again, or `.None` to give up and report `error`.
 ///
-/// `retries` counts those already made. `left_ms` is what is left until the deadline: a wait that would
+/// `retries` counts those already made. `left` is what is left until the deadline: a wait that would
 /// use it up is not worth starting.
-pub fn Retry.wait_ms(retry: Retry, error: Error, retries: u32, left_ms: Option<u64>) -> Option<u64> {
+pub fn Retry.wait(retry: Retry, error: Error, retries: u32, left: Option<std.time.Duration>) -> Option<std.time.Duration> {
     if retries >= retry.max || !error.is_temporary() { return .None }
     let asked = asked_wait(error)
-    if asked is .Some(ms) && ms > retry.asked_cap_ms { return .None }
-    let wait = asked ?? retry.backoff_ms(retries)
-    if left_ms is .Some(left) && wait >= left { return .None }
+    if asked is .Some(wait) && wait > retry.asked_cap { return .None }
+    let wait = asked ?? retry.backoff(retries)
+    if left is .Some(most) && wait >= most { return .None }
     .Some(wait)
 }
 
-priv fn Retry.backoff_ms(retry: Retry, retries: u32) -> u64 {
-    let wait = std.num.min(retry.first_ms, retry.cap_ms)
+priv fn Retry.backoff(retry: Retry, retries: u32) -> std.time.Duration {
+    let wait = std.num.max(std.num.min(retry.first, retry.cap), NO_TIME)
     for _ in 0..retries {
         // Stop at the cap, so that many retries neither overflow nor take long to count.
-        if wait == 0 || wait >= retry.cap_ms { break }
-        wait = std.num.min(std.u64.saturating_mul(wait, 2), retry.cap_ms)
+        if wait == NO_TIME || wait >= retry.cap { break }
+        wait = std.num.min(times(wait, 2), retry.cap)
     }
     wait
 }
 
-priv fn asked_wait(error: Error) -> Option<u64> {
-    match error { .Api { failure } => failure.wait_ms, _ => .None }
+priv fn asked_wait(error: Error) -> Option<std.time.Duration> {
+    match error { .Api { failure } => failure.wait, _ => .None }
 }
 
 /// The moment by which a call must be over, with all its tries and waits. It is a point in time and not a
 /// length, so several calls can share one.
 @derive(Copy, Eq, Show)
-pub struct Deadline { priv at_ns: Option<u64> }
+pub struct Deadline { priv at: Option<std.time.Instant> }
 
-pub fn Deadline.none() -> Deadline { Deadline { at_ns: .None } }
+pub fn Deadline.none() -> Deadline { Deadline { at: .None } }
 
-pub fn Deadline.within(ms: u64) -> Deadline needs { std.sys.Clock } {
-    let ns = std.u64.saturating_mul(ms, 1_000_000)
-    Deadline { at_ns: .Some(std.u64.saturating_add(std.sys.Clock.now(), ns)) }
+/// `length` from now: `Deadline.within(std.time.seconds(30))`.
+pub fn Deadline.within(length: std.time.Duration) -> Deadline needs { std.sys.Clock } {
+    Deadline { at: .Some(later(right_now(), length)) }
 }
 
-/// `.None` without a deadline, `.Some(0)` once it has passed. Rounded up, because a timeout of 0 means
-/// "no limit" to `http`.
-pub fn Deadline.left_ms(deadline: Deadline) -> Option<u64> needs { std.sys.Clock } {
-    let .Some(at) = deadline.at_ns else { return .None }
-    let left = std.u64.saturating_sub(at, std.sys.Clock.now())
-    .Some(left / 1_000_000 + if left % 1_000_000 == 0 { 0 } else { 1 })
+/// `.None` without a deadline, and no time at all once it has passed.
+pub fn Deadline.left(deadline: Deadline) -> Option<std.time.Duration> needs { std.sys.Clock } {
+    let .Some(at) = deadline.at else { return .None }
+    .Some(std.num.max(std.time.since(right_now(), at), NO_TIME))
 }

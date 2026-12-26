@@ -1,0 +1,23 @@
+/// The little arithmetic with `std.time.Duration` that std doesn't have. The only file that reads or writes
+/// raw nanoseconds. Nothing here overflows: it stops at the longest span, 292 years.
+namespace kvasir
+
+priv const NO_TIME: std.time.Duration = std.time.nanos(0)
+priv const ONE_DAY: std.time.Duration = std.time.seconds(86_400)
+
+/// `d` as `http` wants it. Rounded up and at least 1, because a 0 means "no limit" there.
+priv fn http_ms(d: std.time.Duration) -> u64 {
+    if d <= NO_TIME { return 1 }
+    let ns = d.ns.to_u64()
+    ns / 1_000_000 + if ns % 1_000_000 == 0 { 0 } else { 1 }
+}
+
+priv fn times(d: std.time.Duration, n: u64) -> std.time.Duration {
+    std.time.nanos(std.u64.saturating_mul(std.num.max(d, NO_TIME).ns.to_u64(), n))
+}
+
+priv fn right_now() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }
+
+priv fn later(from: std.time.Instant, d: std.time.Duration) -> std.time.Instant {
+    std.time.Instant { ns: std.u64.saturating_add(from.ns, std.num.max(d, NO_TIME).ns.to_u64()) }
+}

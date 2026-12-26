@@ -198,11 +198,11 @@ test "events with the wrong shape are garbled, never a trap" {
 
 priv struct Streamed { result: Result<Message, Error>, texts: Vec<str>, sent: u64, ms: u64, left_open: u64, timeout: http.ClientTimeout, asked: bool }
 
-priv fn play_stream(move steps: Vec<Step>, deadline_ms: Option<u64>) -> Streamed {
+priv fn play_stream(move steps: Vec<Step>, within: Option<u64>) -> Streamed {
     provide { http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(100)), std.sys.Clock.Test, Script(move steps) } {
         let request = Request.new("m", 1)
         request.user("Hi")
-        let deadline = match deadline_ms { .Some(ms) => Deadline.within(ms), .None => Deadline.none() }
+        let deadline = match within { .Some(length) => Deadline.within(ms(length)), .None => Deadline.none() }
         let texts: Vec<str> = []
         let result = try Claude.new("test-key").stream_by(request, deadline) { event => if event is .Text { text } { texts.push(text.clone()) } }
         let sent = http.ClientStubCtrl.requests()

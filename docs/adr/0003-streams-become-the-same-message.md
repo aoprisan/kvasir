@@ -18,4 +18,4 @@
 - Escapes in joined texts can differ from what the server would write (`é` for `\u00e9`). The value is the same, and signatures are over values.
 - The program chooses a layer that streams. With `http.ClientFetch` all events come at the end, and nothing warns about it.
 - Only the opening is retried. `Error.is_temporary` tells the caller about a stream that broke later.
-- There is no limit on the whole stream without a deadline: `timeout_ms` is for each silence. Its size is limited to 256 MiB.
+- There is no limit on the whole stream without a deadline: `timeout` is for each silence. Its size is limited to 256 MiB.
