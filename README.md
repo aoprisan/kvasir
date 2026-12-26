@@ -88,6 +88,6 @@ Package {
 
 ## Work on it
 
-`just ci` checks and tests, also that wrong tools don't compile. `just e2e` runs the examples against a fake server on your machine. `just example "a question"`, `just story "a question"` and `just review` ask the real API and need `ANTHROPIC_API_KEY`; set `KVASIR_MODEL` for another model. GitHub runs `just ci`, `just lint` and `just e2e` on every push. The plan is in [PLAN.md](PLAN.md).
+In a new clone, run `just setup` first. `just ci` checks and tests, also that wrong tools don't compile. `just e2e` runs the examples against a fake server on your machine. `just example "a question"`, `just story "a question"` and `just review` ask the real API and need `ANTHROPIC_API_KEY`; set `KVASIR_MODEL` for another model. GitHub runs `just ci`, `just lint` and `just e2e` on every push. The plan is in [PLAN.md](PLAN.md).
 
 In the Norse myth, Kvasir was so wise that no question could stump him. Dwarves killed him and brewed his blood into the mead of poetry.

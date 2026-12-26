@@ -30,6 +30,6 @@ jobs:
           persist-credentials: false
       - name: Install just and clang
         run: sudo apt-get update -q && sudo apt-get install -yq just clang
-      - name: Install Blood
+      - name: Install Blood and fetch the packages
         run: just setup
       - run: just ${{ matrix.recipes }}
