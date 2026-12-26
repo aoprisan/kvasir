@@ -1,13 +1,5 @@
 # Changelog
 
-## Not released yet
-
-- Remote MCP servers: `Request.mcp_servers`, `Message.mcp_tools`.
-- Tools that Claude searches for: `Request.defer_tools`, `Tool.deferred`, `ServerTool.ToolSearch`, `Part.ToolReference`.
-- The memory tool: `Memory`, `ServerTool.Memory`, and `examples/notes.blood`.
-- Two tools with the same name are refused before sending.
-- Calls at the same time: `Claude.run_tools_at_once`, `Request.run_calls_at_once`.
-
 ## 0.1.0, 2026-12-26
 
 The first version, for Blood 0.0.22 and version 2026-10-21 of the Claude API.
@@ -18,5 +10,10 @@ The first version, for Blood 0.0.22 and version 2026-10-21 of the Claude API.
 - Types for images, documents, search results, citations, caching, thinking, effort, task budgets, tool choice, web search, web fetch, code execution and fallbacks. Beta headers are added when they are needed.
 - What API version 2026-10-21 refuses is refused before sending.
 - Counting tokens, models, message batches and files.
+- Remote MCP servers: `Request.mcp_servers`, `Message.mcp_tools`.
+- Tools that Claude searches for: `Request.defer_tools`, `Tool.deferred`, `ServerTool.ToolSearch`, `Part.ToolReference`.
+- The memory tool: `Memory`, `ServerTool.Memory`, and `examples/notes.blood`.
+- Two tools with the same name are refused before sending.
+- Calls at the same time: `Claude.run_tools_at_once`, `Request.run_calls_at_once`.
 
 Not tried with the real API yet, except for the answer to a wrong key.
