@@ -1,6 +1,6 @@
 # The Claude API, as far as kvasir uses it
 
-Collected on 2026-12-25. **[docs]** is platform.claude.com, **[rs]** is the behaviour of `aoprisan/rust-claude-sdk` 0.4.0. Anything marked [rs] alone still has to be checked against the documentation when its milestone comes.
+Collected on 2026-12-25. **[docs]** is platform.claude.com, **[rs]** is the behaviour of `aoprisan/rust-claude-sdk` 0.4.0. **[live]** was seen in an answer of the real API on 2026-12-26, to a request with an invalid key; no request with a valid key has been sent. Anything marked [rs] alone still has to be checked against the documentation when its milestone comes.
 
 ## Request
 
@@ -8,7 +8,7 @@ Collected on 2026-12-25. **[docs]** is platform.claude.com, **[rs]** is the beha
 
 | Header | Value | Source |
 |---|---|---|
-| `x-api-key` | the key. [rs] sends `Authorization: Bearer` instead and says the API takes both | [rs] |
+| `x-api-key` | the key. [rs] sends `Authorization: Bearer` instead and says the API takes both | [rs][live] |
 | `anthropic-version` | `2026-10-21`, the latest | [docs] |
 | `anthropic-beta` | names joined by commas, only if needed | [rs] |
 
@@ -20,7 +20,7 @@ Collected on 2026-12-25. **[docs]** is platform.claude.com, **[rs]** is the beha
 
 `2023-06-01` is the version before it.
 
-## Errors [rs]
+## Errors [rs][live]
 
 `{"type":"error","error":{"type":"overloaded_error","message":".."},"request_id":".."}`. The request id is also in the header `request-id`, which wins. Another body (from a proxy, say) is `http_error`.
 
@@ -42,7 +42,7 @@ From `build-with-claude/streaming`, read on 2026-12-25. `"stream": true` in the 
 | | |
 |---|---|
 | Retried | lost connections, timeouts, 408, 409, 429, every 5xx (529 is "overloaded") |
-| `x-should-retry` | `true` or `false` wins over the status |
+| `x-should-retry` | `true` or `false` wins over the status. [live]: a 401 comes with `false` |
 | Wait | `retry-after` in seconds, maybe with a fraction; else 0.5 s, 1 s, 2 s, up to 8 s |
 | Limit (ours) | above 60 s the call gives up instead of waiting (ADR 0002) |
 | Streams | only opening one is retried, never after it is open |
