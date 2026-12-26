@@ -44,7 +44,7 @@ test "every setting is encoded as the API documents it" {
     let json = request.to_json()
     assert json == r#"{"model":"m","max_tokens":9,"system":[{"type":"text","text":"Be brief.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]},{"role":"system","content":"Now in French."}],"tools":[{"name":"a","description":"b","input_schema":{},"strict":true,"cache_control":{"type":"ephemeral"}},{"type":"web_search_20260318","name":"web_search","max_uses":2,"allowed_domains":["a.ro"]},{"type":"web_fetch_20260318","name":"web_fetch","blocked_domains":["b.ro"],"citations":{"enabled":true},"max_content_tokens":500},{"type":"code_execution_20260521","name":"code_execution"},{"type":"x"}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true},"cache_control":{"type":"ephemeral"},"thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"xhigh","task_budget":{"type":"tokens","total":20000},"format":{"type":"json_schema","schema":{"type":"object"}}},"stop_sequences":["\n"],"fallbacks":[{"model":"n"}],"container":"c","inference_geo":"eu"}"#
     let _ = std.json.Cursor.new(std.bytes.of_str(json)).raw()?
-    assert Claude.new("k").verdict(request) == ""
+    assert verdict(Claude.new("k"), request) == ""
 }
 
 test "the other choices of the settings" {
@@ -85,7 +85,7 @@ test "a feature in beta brings its header, once" {
 }
 
 /// Why the request isn't sent, or empty.
-priv fn Claude.verdict(claude: Claude, request: Request) -> str {
+priv fn verdict(claude: Claude, request: Request) -> str {
     match try check(claude, request) {
         .Ok(_) => "",
         .Err(error) => match error { .Setup { why } => why.clone(), _ => "$error" },
@@ -107,15 +107,15 @@ test "what version 2026-10-21 refuses is not sent" {
     for (turn, about) in bad {
         let request = Request.new("m", 9)
         request.turns.push(turn.clone())
-        assert claude.verdict(request).contains("turns[0]")
-        assert claude.verdict(request).contains(about)
-        assert older.verdict(request) == ""
+        assert verdict(claude, request).contains("turns[0]")
+        assert verdict(claude, request).contains(about)
+        assert verdict(older, request) == ""
     }
     for name in ["temperature", "top_p", "top_k"] {
         let request = Request.new("m", 9)
         request.extra.push((name.clone(), "1"))
-        assert claude.verdict(request).contains(name)
-        assert older.verdict(request) == ""
+        assert verdict(claude, request).contains(name)
+        assert verdict(older, request) == ""
     }
     let good: Vec<Turn> = [
         .Assistant { raw: [cited.clone()] },
@@ -128,7 +128,7 @@ test "what version 2026-10-21 refuses is not sent" {
     for turn in good {
         let request = Request.new("m", 9)
         request.turns.push(turn.clone())
-        assert claude.verdict(request) == ""
+        assert verdict(claude, request) == ""
     }
 }
 
@@ -136,10 +136,10 @@ test "a field set twice is not sent" {
     let request = Request.new("m", 9)
     request.effort = .Some(.Low)
     request.extra.push(("output_config", "{}"))
-    assert Claude.new("k").verdict(request).contains("`output_config` is set twice")
+    assert verdict(Claude.new("k"), request).contains("`output_config` is set twice")
     let streamed = greeting()
     streamed.extra.push(("stream", "true"))
-    assert Claude.new("k").verdict(streamed).contains("`stream` can't be set")
+    assert verdict(Claude.new("k"), streamed).contains("`stream` can't be set")
     provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0 } {
         let result = try Claude.new("k").create(request)
         assert result is .Err(.Setup { .. })

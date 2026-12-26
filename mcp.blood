@@ -1,0 +1,142 @@
+/// MCP servers that Claude talks to by itself, and tools that it searches for. Pure.
+namespace kvasir
+
+/// A remote MCP server. Anthropic calls it, not this program, so it has to be on the public internet. Its
+/// calls and results are blocks of the answer and need no handler.
+///
+/// Claude reads what its tools return, and that can hold text meant to steer Claude: use servers you trust,
+/// and only the tools you need.
+@derive(Eq, Show)
+pub struct McpServer {
+    /// Of your choice: ASCII letters, digits, `-` and `_`.
+    pub name: str
+    /// Starts with "https://".
+    pub url: str
+    /// An OAuth access token, which you get and refresh yourself. It isn't shown when the request is printed.
+    pub token: Option<Token> = .None
+    pub tools: McpTools = .All
+    /// Claude sees no tool until it finds it with `ServerTool.ToolSearch`. For servers with many tools.
+    pub deferred: bool = false
+    /// Tools it sees from the start although the others are `deferred`.
+    pub loaded: Vec<str> = []
+    /// The list of tools as JSON, from `Message.mcp_tools`. The server isn't asked for it then, and a tool it
+    /// adds or changes later doesn't reach Claude.
+    pub pinned: Option<str> = .None
+    pub cache: Option<Cache> = .None
+}
+
+/// A secret that is part of a request. `std.Redacted` alone has no `Eq`, and a `Request` has.
+@derive(Show)
+pub struct Token { priv value: std.Redacted<str> }
+
+pub fn Token.new(text: str) -> Token { Token { value: std.Redacted.new(text.trim().clone()) } }
+
+impl std.Eq for Token {
+    fn eq(a: Token, b: Token) -> bool { a.value.expose() == b.value.expose() }
+}
+
+@derive(Eq, Show)
+pub enum McpTools {
+    /// Also those that the server adds later.
+    All
+    Only { names: Vec<str> }
+    /// All but these. A tool that the server renames or adds is allowed, so `Only` is safer.
+    Except { names: Vec<str> }
+}
+
+/// How Claude searches among the tools that are `deferred`.
+@derive(Copy, Eq, Show)
+pub enum SearchBy { Words, Regex }
+
+pub fn McpServer.new(name: str, url: str) -> McpServer { McpServer { name: name.clone(), url: url.clone() } }
+
+/// With an OAuth access token.
+pub fn McpServer.with_token(server: McpServer, token: str) -> McpServer {
+    let all = server.clone()
+    all.token = .Some(Token.new(token))
+    all
+}
+
+/// Claude doesn't see the tools now in the request until it searches for them, all but those named in
+/// `except`. This saves tokens from about ten tools on. The three to five used most belong in `except`.
+pub fn Request.defer_tools(mut request: Request, except: Vec<str>) {
+    for tool in mut request.tools { tool.deferred = !except.contains(tool.name) }
+    for tool in request.server_tools { if tool is .ToolSearch { .. } { return } }
+    request.server_tools.push(.ToolSearch { by: .Words })
+}
+
+/// The tools that the MCP server `name` had when it was asked for this answer, as JSON for
+/// `McpServer.pinned`. `.None` if it wasn't asked: within a conversation the first answer has the list.
+pub fn Message.mcp_tools(message: Message, name: str) -> Option<str> {
+    for part in message.content {
+        if part.block is .Other { kind: "mcp_tool_listing" } && text_in(part.raw, "mcp_server_name") is .Some(server) && server == name {
+            return try { opt_raw(std.json.Cursor.new(std.bytes.of_str(part.raw)), "tools")? } catch { std.json.Bad { .. } => .None }
+        }
+    }
+    .None
+}
+
+/// An entry of `mcp_servers`.
+priv fn mcp_server_json(server: McpServer) -> str {
+    let token = match server.token { .Some(secret) => ",\"authorization_token\":${std.json.encode(secret.value.expose())}", .None => "" }
+    "{\"type\":\"url\",\"url\":${std.json.encode(server.url)},\"name\":${std.json.encode(server.name)}$token}"
+}
+
+/// The entry of `tools` that belongs to it. The API wants exactly one for each server.
+priv fn mcp_toolset_json(server: McpServer) -> str {
+    let out = "{\"type\":\"mcp_toolset\",\"mcp_server_name\":${std.json.encode(server.name)}"
+    let defaults: Vec<str> = []
+    if server.tools is .Only { .. } { defaults.push("\"enabled\":false") }
+    if server.deferred { defaults.push("\"defer_loading\":true") }
+    if !defaults.is_empty() { out.push(",\"default_config\":{${std.text.join(defaults, ",")}}") }
+    let (listed, enabled): (Vec<str>, bool) = match server.tools {
+        .All => ([], true),
+        .Only { names } => (names.clone(), true),
+        .Except { names } => (names.clone(), false),
+    }
+    // One entry for each name: a name that is there twice would leave it to the server which one counts.
+    let names: Vec<str> = []
+    for name in listed { if !names.contains(name) { names.push(name.clone()) } }
+    if server.deferred { for name in server.loaded { if !names.contains(name) { names.push(name.clone()) } } }
+    let configs: Vec<str> = []
+    for name in names {
+        let settings: Vec<str> = []
+        if listed.contains(name) { settings.push("\"enabled\":$enabled") }
+        if server.deferred && server.loaded.contains(name) { settings.push("\"defer_loading\":false") }
+        configs.push("${std.json.encode(name)}:{${std.text.join(settings, ",")}}")
+    }
+    if !configs.is_empty() { out.push(",\"configs\":{${std.text.join(configs, ",")}}") }
+    if server.pinned is .Some(tools) { out.push(",\"tools\":$tools") }
+    out.push("}")
+    match server.cache { .Some(cache) => with_cache(out, cache), .None => out }
+}
+
+/// Fails for what the API refuses with every model, and for what would send a token in the clear.
+priv fn check_tools(request: Request) fails { Error } {
+    let names: Set<str> = Set.new()
+    for server in request.mcp_servers {
+        if server.name.is_empty() { fail refused("an MCP server needs a name") }
+        if !names.insert(server.name.clone()) { fail refused("two MCP servers are called `${server.name}`") }
+        if !std.text.lower(server.url).starts_with("https://") { fail refused("the address of the MCP server `${server.name}` has to start with https://") }
+        if server.pinned is .Some(tools) && !is_list(tools) { fail refused("`pinned` of the MCP server `${server.name}` is not a JSON list") }
+    }
+    let (waiting, there) = (false, !request.server_tools.is_empty())
+    for tool in request.tools {
+        if !tool.deferred {
+            there = true
+            continue
+        }
+        waiting = true
+        if tool.cache is .Some(_) { fail refused("the tool `${tool.name}` is deferred, so it can't have a cache mark") }
+    }
+    for server in request.mcp_servers { if !server.deferred || !server.loaded.is_empty() { there = true } }
+    if waiting && !there { fail refused("every tool is deferred, so Claude has none to begin with: add `ServerTool.ToolSearch`") }
+}
+
+/// Whether it is one JSON list and nothing else, which could add fields to the request.
+priv fn is_list(json: str) -> bool {
+    try {
+        let whole = std.json.Cursor.new(std.bytes.of_str(json))
+        whole.kind()? == .Array && whole.raw()?.len == json.trim().len()
+    } catch { std.json.Bad { .. } => false }
+}

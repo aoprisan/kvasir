@@ -240,7 +240,11 @@ priv fn Claude.request(claude: Claude, ask: Ask, total: Option<std.time.Duration
         req.body = ask.body.clone()
         if !ask.content_type.is_empty() { req = req.with_header("Content-Type", ask.content_type)? }
         let betas = claude.betas.clone()
-        for beta in ask.betas { if !betas.contains(beta) { betas.push(beta.clone()) } }
+        for beta in ask.betas {
+            // The API refuses two versions of the MCP connector. The one that the caller chose comes first.
+            let second = beta.starts_with("mcp-client-") && betas.any { other => other.starts_with("mcp-client-") }
+            if !second && !betas.contains(beta) { betas.push(beta.clone()) }
+        }
         if betas.is_empty() { req } else { req.with_header("anthropic-beta", std.text.join(betas, ","))? }
     } catch { _ => fail .Setup { why: "the API key or a header has a character that isn't allowed" } }
 }

@@ -29,6 +29,7 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - `sse.blood`: splits bytes into events. Pure.
 - `damage_tests.blood`: thousands of damaged answers and streams. An error is fine, a trap is not.
 - `tools.blood`: `run_tools`, `stream_tools`, `Call`, `Output` and `Run`. The steps on `Request` are pure.
+- `mcp.blood`: `McpServer`, `Request.defer_tools`, and what the API would refuse about them. Pure.
 - `schema.blood`: the derives `Tools` and `Schema`, which write JSON Schema. `std.Json` reads the values.
 - `tools/refusals.sh`: tools that must not compile, and the message for each. A new refusal gets a case there.
 - `parts.blood`: the kinds of content and settings of a request, and their JSON. Names with dates in them are here.
@@ -79,5 +80,6 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - `==` on an enum field of a list element was refused once ("borrowed register defined by a non-borrowing op"); `is` works. It did not happen again in a small example.
 - A `std.json.Cursor` can't be replaced by its own child in a loop ("LenderKilled"): walk down by recursion.
 - A list literal bound with `let` is an array, not a `Vec`: `let steps: Vec<Step> = [...]`.
+- `std.Redacted` has no `Eq`, so a struct with one can't derive it. `Token` in `mcp.blood` wraps it.
 - `blood lint` without names also reports on the `http` package. `just lint` names our files.
 

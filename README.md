@@ -42,6 +42,17 @@ let run = claude.run_tools(mut request) { call =>
 
 Input that doesn't fit goes back to Claude as an error, and your function isn't called. A call that was cut off never runs. After an error or `max_requests`, call `run_tools` again with the same request: it carries on, and no call that has a result runs twice.
 
+With more than about ten tools, let Claude search for them, which saves tokens: `request.defer_tools(["weather"])` hides all but those named. Tools of a remote MCP server run without your code:
+
+```blood
+request.mcp_servers.push(kvasir.McpServer {
+    tools: .Only { names: ["search_events"] },
+    ..kvasir.McpServer.new("calendar", "https://example.com/mcp").with_token(token)
+})
+```
+
+This is in beta at Anthropic. What such a server returns is read by Claude and can try to steer it, so use servers you trust.
+
 Answers can be a type of your own, too:
 
 ```blood

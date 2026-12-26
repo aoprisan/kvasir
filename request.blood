@@ -12,6 +12,8 @@ pub struct Request {
     pub tools: Vec<Tool> = []
     /// Tools that run at Anthropic. They come after `tools`.
     pub server_tools: Vec<ServerTool> = []
+    /// Their tools come last. In beta, and not covered by zero data retention.
+    pub mcp_servers: Vec<McpServer> = []
     pub tool_choice: Option<ToolChoice> = .None
     /// Caches the conversation up to its last block, and moves on with it.
     pub cache: Option<Cache> = .None
@@ -56,6 +58,9 @@ pub enum Part {
     ToolResult { id: str, content: str, is_error: bool }
     /// The same with images, documents or search results.
     ToolResultParts { id: str, parts: Vec<Part>, is_error: bool }
+    /// In the result of a search of your own: a tool of the request that is `deferred`, and that Claude can
+    /// see from here on.
+    ToolReference { tool: str }
     /// Everything up to and with this part goes into the cache. The API takes four such marks.
     Cached { part: Box<Part>, cache: Cache }
     /// A block this package has no type for yet, as JSON.
@@ -72,6 +77,8 @@ pub struct Tool {
     pub strict: bool = false
     /// Caches the tools up to and with this one.
     pub cache: Option<Cache> = .None
+    /// Claude sees it only after a search has found it. `Request.defer_tools` sets this for many.
+    pub deferred: bool = false
 }
 
 pub fn Request.new(model: str, max_tokens: u64) -> Request { Request { model: model.clone(), max_tokens } }
@@ -160,7 +167,13 @@ priv fn fields_of(request: Request) -> Vec<(str, str)> {
     let tools: Vec<str> = []
     for tool in request.tools { tools.push(tool_json(tool)) }
     for tool in request.server_tools { tools.push(server_tool_json(tool)) }
+    for server in request.mcp_servers { tools.push(mcp_toolset_json(server)) }
     if !tools.is_empty() { all.push(("tools", "[${std.text.join(tools, ",")}]")) }
+    if !request.mcp_servers.is_empty() {
+        let servers: Vec<str> = []
+        for server in request.mcp_servers { servers.push(mcp_server_json(server)) }
+        all.push(("mcp_servers", "[${std.text.join(servers, ",")}]"))
+    }
     if request.tool_choice is .Some(choice) { all.push(("tool_choice", choice_json(choice))) }
     if request.cache is .Some(cache) { all.push(("cache_control", cache_json(cache))) }
     if request.thinking is .Some(thinking) { all.push(("thinking", thinking_json(thinking))) }
@@ -192,7 +205,8 @@ pub fn Request.to_stream_json(request: Request) -> str {
 priv fn needed_betas(request: Request) -> Vec<str> {
     let betas = request.betas.clone()
     if request.task_budget is .Some(_) { betas.push("task-budgets-2026-03-13") }
-    if request.fallbacks is .Some(_) || request.fell_back() { betas.push("server-side-fallback-2026-07-01") }
+    if request.fallbacks is .Some(_) || request.has_answer_with("fallback") { betas.push("server-side-fallback-2026-07-01") }
+    if !request.mcp_servers.is_empty() || request.has_answer_with("mcp_tool") { betas.push(MCP_BETA.clone()) }
     if request.thinking is .Some(.Adaptive { display: .Some(how) }) {
         match how {
             .Updates => betas.push("thinking-display-updates-2026-08-18"),
@@ -203,11 +217,14 @@ priv fn needed_betas(request: Request) -> Vec<str> {
     betas
 }
 
-/// Whether an answer in the conversation came from another model. Its `fallback` block goes back too, and
-/// needs the beta header even if the request has no `fallbacks` any more.
-priv fn Request.fell_back(request: Request) -> bool {
+/// The newest version of the connector, and the only one that passes on images. A request can have only one.
+priv const MCP_BETA: str = "mcp-client-2026-11-21"
+
+/// Whether an answer in the conversation has a block whose kind starts with `start`. A block of a feature in
+/// beta goes back too, and needs its header even if the request doesn't use the feature any more.
+priv fn Request.has_answer_with(request: Request, start: str) -> bool {
     for turn in request.turns {
-        if turn is .Assistant { raw } { for json in raw { if kind_of(json) is .Some("fallback") { return true } } }
+        if turn is .Assistant { raw } { for json in raw { if kind_of(json) is .Some(kind) && kind.starts_with(start) { return true } } }
     }
     false
 }
@@ -252,6 +269,7 @@ priv fn part_json(part: Part) -> str {
             "{\"type\":\"tool_result\",\"tool_use_id\":${std.json.encode(id)},\"content\":${std.json.encode(content)},\"is_error\":$is_error}",
         .ToolResultParts { id, parts, is_error } =>
             "{\"type\":\"tool_result\",\"tool_use_id\":${std.json.encode(id)},\"content\":${parts_json(parts)},\"is_error\":$is_error}",
+        .ToolReference { tool } => "{\"type\":\"tool_reference\",\"tool_name\":${std.json.encode(tool)}}",
         .Cached { part: inner, cache } => with_cache(part_json(inner.view()), cache),
         .Raw { json } => json.clone(),
     }
@@ -260,6 +278,6 @@ priv fn part_json(part: Part) -> str {
 priv const CITED: str = r#","citations":{"enabled":true}"#
 
 priv fn tool_json(tool: Tool) -> str {
-    let out = "{\"name\":${std.json.encode(tool.name)},\"description\":${std.json.encode(tool.description)},\"input_schema\":${tool.input_schema}${if tool.strict { ",\"strict\":true" } else { "" }}}"
+    let out = "{\"name\":${std.json.encode(tool.name)},\"description\":${std.json.encode(tool.description)},\"input_schema\":${tool.input_schema}${if tool.strict { ",\"strict\":true" } else { "" }}${if tool.deferred { ",\"defer_loading\":true" } else { "" }}}"
     match tool.cache { .Some(cache) => with_cache(out, cache), .None => out }
 }
