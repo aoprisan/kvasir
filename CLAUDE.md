@@ -31,6 +31,7 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - `tools.blood`: `run_tools`, `stream_tools`, `Call`, `Output` and `Run`. The steps on `Request` are pure.
 - `mcp.blood`: `McpServer`, `Request.defer_tools`, and what the API would refuse about them. Pure.
 - `memory.blood`: `Memory`, which does what the memory tool asks for. Pure, and never the file system (ADR 0011).
+- `compact.blood`: `Claude.compact`, `make_room` for the tool loop, `ClearTools`, and what a summary costs (ADR 0013).
 - `schema.blood`: the derives `Tools` and `Schema`, which write JSON Schema. `std.Json` reads the values.
 - `tools/refusals.sh`: tools that must not compile, and the message for each. A new refusal gets a case there.
 - `parts.blood`: the kinds of content and settings of a request, and their JSON. Names with dates in them are here.

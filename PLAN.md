@@ -17,7 +17,7 @@ Milestones 1 to 7 are done and tested against a fake server. Nothing has been ru
    - run `just example`, `just story` and `just review` against the real API, and correct what differs in `v0.1.1`;
    - the awesome-blood lists.
 
-10. **More tools.** Done: MCP servers and tool search (ADR 0010), the memory tool (ADR 0011), and calls at the same time (ADR 0012).
+10. **More tools.** Done: MCP servers and tool search (ADR 0010), the memory tool (ADR 0011), calls at the same time (ADR 0012), and keeping long conversations small (ADR 0013). A summary that keeps the last turns, or that is written in the background, is left for later.
 
 Left for later: `speed`, and the bash and editor tools. They work through `extra` and `ServerTool.Raw`.
 

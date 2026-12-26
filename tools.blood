@@ -27,6 +27,10 @@ pub struct Limits {
     pub max_requests: u32 = 20
     /// For everything together. It can't interrupt a tool.
     pub deadline: Deadline = Deadline.none()
+    /// Has Claude replace the conversation with a summary when it has more tokens than this, as
+    /// `Claude.compact` does. Only between two answers, after the tools ran, and not counted as a request.
+    /// If no summary comes back, or one that is too long as well, the loop goes on without.
+    pub compact_above: Option<u64> = .None
 }
 
 /// How a tool loop ended.
@@ -35,7 +39,7 @@ pub struct Run {
     /// The last answer. It is already part of the request, unless `Request.reply` left it out.
     pub message: Message
     pub requests: u32
-    /// Of all answers together.
+    /// Of all answers together, and of summaries.
     pub usage: Usage
     priv finished: bool
 }
@@ -64,7 +68,7 @@ pub fn Claude.run_tools(claude: Claude, mut request: Request, handler: Call -> O
 
 /// `run_tools` with limits of your own.
 pub fn Claude.run_tools_by(claude: Claude, mut request: Request, limits: Limits, handler: Call -> Output fails E) -> Run needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error, E } {
-    tool_loop(mut request, limits, handler) { asked => claude.create_by(asked, limits.deadline)? }?
+    tool_loop(claude, mut request, limits, handler) { asked => claude.create_by(asked, limits.deadline)? }?
 }
 
 /// `run_tools_by` that runs up to `at_once` calls of one answer at the same time, on other threads. For tools
@@ -80,6 +84,7 @@ pub fn Claude.run_tools_at_once(claude: Claude, mut request: Request, limits: Li
         let message = claude.create_by(request, limits.deadline)?
         if tally.take(mut request, message, limits) is .Some(run) { return run }
         request.run_calls_at_once(at_once, handler)
+        make_room(claude, mut request, message, limits, mut tally)?
     }
 }
 
@@ -87,28 +92,37 @@ pub fn Claude.run_tools_at_once(claude: Claude, mut request: Request, limits: Li
 /// answers, never during one. If a stream breaks off, nothing of that answer is in the request.
 /// The two can't change the same variable of yours.
 pub fn Claude.stream_tools(claude: Claude, mut request: Request, limits: Limits, on_event: Event -> () fails E, handler: Call -> Output fails E) -> Run needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error, E } {
-    tool_loop(mut request, limits, handler) { asked => claude.stream_by(asked, limits.deadline, on_event)? }?
+    tool_loop(claude, mut request, limits, handler) { asked => claude.stream_by(asked, limits.deadline, on_event)? }?
 }
 
 /// The loop; `answer` gets the next message.
-priv fn tool_loop(mut request: Request, limits: Limits, handler: Call -> Output fails E, answer: Request -> Message fails E) -> Run fails { E } {
+priv fn tool_loop(claude: Claude, mut request: Request, limits: Limits, handler: Call -> Output fails E, answer: Request -> Message fails E) -> Run needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error, E } {
     request.run_calls(handler)?
     let tally = Tally {}
     loop {
         let message = answer(request)?
         if tally.take(mut request, message, limits) is .Some(run) { return run }
         request.run_calls(handler)?
+        make_room(claude, mut request, message, limits, mut tally)?
     }
 }
 
 /// What the answers of a loop add up to.
 @derive(Copy)
-priv struct Tally { requests: u32 = 0, usage: Usage = Usage {} }
+priv struct Tally {
+    requests: u32 = 0
+    usage: Usage = Usage {}
+    /// Whether the last step was a summary.
+    is_new_summary: bool = false
+    /// Whether trying another one is of no use.
+    no_summaries: bool = false
+}
 
 /// Adds an answer to the request. Returns how the loop ended, if it did.
 priv fn Tally.take(mut tally: Tally, mut request: Request, message: Message, limits: Limits) -> Option<Run> {
     tally.requests += 1
     add_usage(mut tally.usage, message.usage)
+    add_usage(mut tally.usage, message.compaction_usage())
     request.reply(message)
     let more = match message.stop_reason {
         .Some(.ToolUse) => has_calls(message),
