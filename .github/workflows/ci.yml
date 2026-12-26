@@ -1,0 +1,35 @@
+# The same recipes as on your own machine. No key and no real API.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  run:
+    # A pull request from this repository was already tested when its branch was pushed.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    name: just ${{ matrix.recipes }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        recipes: ["ci lint", "e2e"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install just and clang
+        run: sudo apt-get update -q && sudo apt-get install -yq just clang
+      - name: Install Blood and fetch the packages
+        run: just setup
+      - run: just ${{ matrix.recipes }}
