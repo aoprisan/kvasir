@@ -1,7 +1,7 @@
 /// What can go wrong, and what the server said about it.
 namespace kvasir
 
-/// Never holds the key or the request.
+/// Never holds the key, nor the request unless the API's own message repeats some of it.
 @derive(Eq, Show)
 pub enum Error {
     /// The request was not sent.
@@ -9,6 +9,7 @@ pub enum Error {
     Api { failure: Failure }
     /// No answer arrived.
     Network { why: str }
+    /// The deadline or `Claude.timeout` ran out. What was asked may still have been done, and paid for.
     TimedOut
     /// The task that was waiting for the answer was cancelled.
     Cancelled

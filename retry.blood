@@ -18,12 +18,13 @@ pub struct Retry {
 /// How long to wait before trying again, or `.None` to give up and report `error`.
 ///
 /// `retries` counts those already made. `left` is what is left until the deadline: a wait that would
-/// use it up is not worth starting.
-pub fn Retry.wait(retry: Retry, error: Error, retries: u32, left: Option<std.time.Duration>) -> Option<std.time.Duration> {
+/// use it up is not worth starting. `dice` takes off up to a quarter of our own waits, so that programs that
+/// failed together don't all come back together. The server's wait is taken as it is.
+pub fn Retry.wait(retry: Retry, error: Error, retries: u32, left: Option<std.time.Duration>, dice: u8) -> Option<std.time.Duration> {
     if retries >= retry.max || !error.is_temporary() { return .None }
     let asked = asked_wait(error)
     if asked is .Some(wait) && wait > retry.asked_cap { return .None }
-    let wait = asked ?? retry.backoff(retries)
+    let wait = asked ?? spread(retry.backoff(retries), dice)
     if left is .Some(most) && wait >= most { return .None }
     .Some(wait)
 }

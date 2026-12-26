@@ -23,6 +23,8 @@ pub enum StopReason {
     EndTurn, MaxTokens, StopSequence, ToolUse, PauseTurn, Refusal
     /// The conversation fills the model's whole context window.
     ContextFull
+    /// The answer doesn't fit the schema it was given. Of no use, and `Request.reply` leaves it out.
+    SchemaFailed
     /// One that is newer than this package.
     Other { reason: str }
 }
@@ -50,7 +52,12 @@ pub struct Message {
     pub model: str
     pub content: Vec<Received>
     pub stop_reason: Option<StopReason>
+    /// Which of `Request.stop_sequences` it was.
+    pub stop_sequence: Option<str> = .None
     pub usage: Usage
+    /// The same as JSON, with what `Usage` has no field for: `cache_creation` by lifetime, `server_tool_use`,
+    /// `output_tokens_details`, `service_tier` and so on.
+    pub usage_raw: str = "{}"
     /// Quote it when you report a problem to Anthropic.
     pub request_id: Option<str>
     /// More about the stop, as JSON: for a refusal its `category` and `explanation`.
@@ -59,7 +66,7 @@ pub struct Message {
     pub container: Option<str> = .None
     /// Pieces of a stream that could not become part of `content`, as JSON or cut-off JSON: tool input that
     /// was cut off, blocks that never ended, and kinds of delta newer than this package. If it isn't empty,
-    /// `Request.reply` sends an answer with something missing. Always empty after `create`.
+    /// `Request.reply` sends an answer with something missing, but no call with such input is run. Always empty after `create`.
     pub dropped: Vec<str> = []
 }
 
@@ -137,11 +144,12 @@ priv fn message_at(from: std.json.Cursor, request_id: Option<str>) -> Message fa
         .Some(reason) => .Some(stop_reason(reason)),
         .None => .None,
     }
-    let usage = std.json.decode<Usage>(raw_json(from.field("usage")?)?)?
+    let usage_raw = raw_json(from.field("usage")?)?
+    let usage = std.json.decode<Usage>(usage_raw)?
     Message {
         id: from.field("id")?.as_str()?,
         model: from.field("model")?.as_str()?,
-        content, stop_reason: stop, usage, request_id: request_id.clone(),
+        content, stop_reason: stop, usage, usage_raw, stop_sequence: from.opt_str("stop_sequence")?, request_id: request_id.clone(),
         stop_details: opt_raw(from, "stop_details")?, container: container_id(from)?,
     }
 }
@@ -168,6 +176,7 @@ priv fn stop_reason(reason: str) -> StopReason {
         "pause_turn" => .PauseTurn,
         "refusal" => .Refusal,
         "model_context_window_exceeded" => .ContextFull,
+        "schema_enforcement_failed" => .SchemaFailed,
         _ => .Other { reason: reason.clone() },
     }
 }

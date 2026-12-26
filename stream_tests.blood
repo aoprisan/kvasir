@@ -199,7 +199,7 @@ test "events with the wrong shape are garbled, never a trap" {
 priv struct Streamed { result: Result<Message, Error>, texts: Vec<str>, sent: u64, ms: u64, left_open: u64, timeout: http.ClientTimeout, asked: bool }
 
 priv fn play_stream(move steps: Vec<Step>, within: Option<u64>) -> Streamed {
-    provide { http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(100)), std.sys.Clock.Test, Script(move steps) } {
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(100)), std.sys.Clock.Test, Dice0, Script(move steps) } {
         let request = Request.new("m", 1)
         request.user("Hi")
         let deadline = match within { .Some(length) => Deadline.within(ms(length)), .None => Deadline.none() }
@@ -273,7 +273,7 @@ test "the deadline ends a stream while Claude is still writing" {
 @derive(Copy, Eq, Show) priv enum Stop { Enough }
 
 test "the caller can stop a stream by failing" {
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([stream_of(events())]) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([stream_of(events())]) } {
         let request = Request.new("m", 1)
         let stopped = try { let _ = Claude.new("k").stream(request) { event => if event is .Text { .. } { fail Stop.Enough } }?
             false } catch { Stop.Enough => true, _ => ? }
@@ -287,4 +287,15 @@ test "the reason of a refusal and the container come at the end of a stream" {
     assert message.is_refusal()
     assert message.stop_details == .Some(r#"{"category":"bio"}"#)
     assert message.container == .Some("c9")
+}
+
+test "the end of a stream says which stop sequence it was, and everything that was used" {
+    let end = r#"{"type":"message_delta","delta":{"stop_reason":"stop_sequence","stop_sequence":"END"},"usage":{"output_tokens":9,"input_tokens":null,"server_tool_use":{"web_search_requests":2}}}"#
+    let (message, _) = read([sse([START, end, STOP])])?
+    assert message.stop_reason == .Some(.StopSequence)
+    assert message.stop_sequence == .Some("END")
+    assert message.usage_raw == r#"{"input_tokens":50,"output_tokens":9,"cache_read_input_tokens":40,"server_tool_use":{"web_search_requests":2}}"#
+    let whole = read_message(r#"{"id":"m","model":"m","content":[],"stop_reason":"stop_sequence","stop_sequence":"END","usage":{"input_tokens":1,"service_tier":"batch"}}"#, .None)?
+    assert whole.stop_sequence == .Some("END")
+    assert whole.usage_raw == r#"{"input_tokens":1,"service_tier":"batch"}"#
 }

@@ -30,7 +30,7 @@ pub fn main() -> u8 {
     }
 }
 
-fn read_reviews() needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { kvasir.Error, std.sys.IoError } {
+fn read_reviews() needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { kvasir.Error, std.sys.IoError } {
     let claude = kvasir.Claude.from_env()?
     let model = claude.model(std.sys.Env.var("KVASIR_MODEL") ?? "claude-haiku-5-5")?
     std.sys.Stdio.write_out("${model.id} reads up to ${model.max_input_tokens ?? 0} tokens.\n")?

@@ -84,11 +84,24 @@ pub fn Request.user(mut request: Request, text: str) {
 pub fn Request.user_parts(mut request: Request, move parts: Vec<Part>) { request.turns.push(.User { parts }) }
 
 /// Adds an answer to the conversation, so that the next request carries on from it.
+///
+/// Tool calls are left for `run_calls` only if Claude stopped for them. Any others can be cut off, so they get
+/// an error as their result at once, as does a call whose input didn't arrive whole. An answer that the API
+/// says to discard is left out, a refusal or one that doesn't fit its schema, and so is one with nothing in
+/// it, which the API would refuse.
 pub fn Request.reply(mut request: Request, message: Message) {
-    let raw: Vec<str> = []
-    for part in message.content { raw.push(part.raw.clone()) }
-    request.turns.push(.Assistant { raw })
     if message.container is .Some(id) { request.container = .Some(id.clone()) }
+    if message.stop_reason is .Some(.Refusal | .SchemaFailed) { return }
+    let raw: Vec<str> = []
+    for part in message.content { if part.block != (Block.Text { text: "" }) { raw.push(part.raw.clone()) } }
+    if raw.is_empty() { return }
+    request.turns.push(.Assistant { raw })
+    if message.stop_reason != .Some(.ToolUse) { return request.decline_calls() }
+    for part in message.content {
+        if part.block is .ToolUse { id, input, .. } && !is_object(input) {
+            add_result(mut request, id, Output.error("not run: the input was cut off"))
+        }
+    }
 }
 
 /// The part, marked for the cache.

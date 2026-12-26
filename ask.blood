@@ -18,12 +18,12 @@ pub struct Answer<T> { pub value: Option<T>, pub message: Message }
 ///     if claude.ask<Review>(request)?.value is .Some(review) { .. }
 ///
 /// `T` is a struct, and its doc comments tell Claude what goes where. Citations can't be on.
-pub fn Claude.ask<T: std.Json + Schema>(claude: Claude, request: Request) -> Answer<T> needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Claude.ask<T: std.Json + Schema>(claude: Claude, request: Request) -> Answer<T> needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
     claude.ask_by<T>(request, Deadline.none())?
 }
 
 /// `ask` that is over by `deadline`.
-pub fn Claude.ask_by<T: std.Json + Schema>(claude: Claude, request: Request, deadline: Deadline) -> Answer<T> needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Claude.ask_by<T: std.Json + Schema>(claude: Claude, request: Request, deadline: Deadline) -> Answer<T> needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
     let message = claude.create_by(request.typed<T>(), deadline)?
     Answer { value: message.read<T>(), message }
 }

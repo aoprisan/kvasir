@@ -18,7 +18,7 @@ pub struct Page<T> {
 
 /// How many input tokens the request has, as an estimate and for free. The API refuses server tools here,
 /// and images and documents that aren't in the request itself.
-pub fn Claude.count_tokens(claude: Claude, request: Request) -> u64 needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Claude.count_tokens(claude: Claude, request: Request) -> u64 needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
     let ask = message_call(claude, request, "/v1/messages/count_tokens")?
     ask.body = .Json { data: count_json(request) }
     fetch<Counted>(claude, ask)?.input_tokens
@@ -27,13 +27,13 @@ pub fn Claude.count_tokens(claude: Claude, request: Request) -> u64 needs { http
 @derive(std.Json, Copy)
 priv struct Counted { input_tokens: u64 }
 
-/// Only the fields that endpoint has.
+/// Without the fields that endpoint doesn't have.
 priv fn count_json(request: Request) -> str {
     let plain = request.clone()
     plain.task_budget = .None
     let all: Vec<str> = []
     for (name, json) in fields_of(plain) {
-        if !(name is "max_tokens" | "stop_sequences" | "fallbacks" | "container") { all.push("${std.json.encode(name)}:$json") }
+        if !(name is "max_tokens" | "stop_sequences" | "fallbacks" | "container" | "metadata" | "service_tier" | "inference_geo") { all.push("${std.json.encode(name)}:$json") }
     }
     "{${std.text.join(all, ",")}}"
 }
@@ -67,12 +67,12 @@ priv fn supported(at: std.json.Cursor, path: Vec<str>, from: u64) -> bool fails 
     supported(next, path, from + 1)?
 }
 
-pub fn Claude.list_models(claude: Claude, at: Paging) -> Page<Model> needs { http.Client, std.sys.Clock } fails { Error } {
-    fetch<ById<Model>>(claude, Ask { path: "/v1/models${query(at, "after_id")}" })?.page()
+pub fn Claude.list_models(claude: Claude, at: Paging) -> Page<Model> needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    fetch<ById<Model>>(claude, Ask { path: "/v1/models${query(at, "after_id")}" })?.page()?
 }
 
 /// By its name or an alias.
-pub fn Claude.model(claude: Claude, id: str) -> Model needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Claude.model(claude: Claude, id: str) -> Model needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
     fetch<Model>(claude, Ask { path: "/v1/models/${segment(id)?}" })?
 }
 
@@ -80,7 +80,8 @@ pub fn Claude.model(claude: Claude, id: str) -> Model needs { http.Client, std.s
 @derive(std.Json)
 priv struct ById<T> { data: Vec<T>, has_more: bool = false, last_id: Option<str> = .None }
 
-priv fn ById.page<T: std.Clone>(from: ById<T>) -> Page<T> {
+priv fn ById.page<T: std.Clone>(from: ById<T>) -> Page<T> fails { Error } {
+    if from.has_more && from.last_id is .None { fail .Garbled { why: "the list goes on, but doesn't say where" } }
     Page { items: from.data.clone(), next: if from.has_more { from.last_id.clone() } else { .None } }
 }
 
@@ -131,7 +132,7 @@ pub enum Outcome {
 
 /// Hands in the requests. After an error that leaves open whether the batch exists, it isn't tried again,
 /// since a second one costs money too: look for it with `list_batches`.
-pub fn Claude.create_batch(claude: Claude, entries: Vec<Entry>) -> Batch needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Claude.create_batch(claude: Claude, entries: Vec<Entry>) -> Batch needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
     let ask = Ask { method: .Post, path: "/v1/messages/batches", repeatable: false }
     ask.body = .Json { data: batch_json(claude, entries)? }
     for entry in entries {
@@ -158,34 +159,34 @@ priv fn batch_json(claude: Claude, entries: Vec<Entry>) -> str fails { Error } {
 }
 
 /// Ask again every minute or so, until `is_ended`.
-pub fn Claude.batch(claude: Claude, id: str) -> Batch needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Claude.batch(claude: Claude, id: str) -> Batch needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
     fetch<Batch>(claude, Ask { path: "/v1/messages/batches/${segment(id)?}" })?
 }
 
-pub fn Claude.list_batches(claude: Claude, at: Paging) -> Page<Batch> needs { http.Client, std.sys.Clock } fails { Error } {
-    fetch<ById<Batch>>(claude, Ask { path: "/v1/messages/batches${query(at, "after_id")}" })?.page()
+pub fn Claude.list_batches(claude: Claude, at: Paging) -> Page<Batch> needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    fetch<ById<Batch>>(claude, Ask { path: "/v1/messages/batches${query(at, "after_id")}" })?.page()?
 }
 
 /// What is already done keeps its result.
-pub fn Claude.cancel_batch(claude: Claude, id: str) -> Batch needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Claude.cancel_batch(claude: Claude, id: str) -> Batch needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
     fetch<Batch>(claude, Ask { method: .Post, path: "/v1/messages/batches/${segment(id)?}/cancel" })?
 }
 
 /// Only a batch that has ended.
-pub fn Claude.delete_batch(claude: Claude, id: str) needs { http.Client, std.sys.Clock } fails { Error } {
-    let _ = call(claude, Ask { method: .Delete, path: "/v1/messages/batches/${segment(id)?}" }, Deadline.none())?
+pub fn Claude.delete_batch(claude: Claude, id: str) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    remove(claude, "/v1/messages/batches/${segment(id)?}")?
 }
 
 /// Calls `on_result` for each result of a batch that has ended, in any order. They can be many: with
 /// `http.Client.Live` or `http.Client.Reactor` only one is in memory at a time.
-pub fn Claude.batch_results(claude: Claude, id: str, on_result: BatchResult -> () fails E) needs { http.Client, std.sys.Clock } fails { Error, E } {
+pub fn Claude.batch_results(claude: Claude, id: str, on_result: BatchResult -> () fails E) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error, E } {
     let opened = open_stream(claude, Ask { path: "/v1/messages/batches/${segment(id)?}/results", max_bytes: std.u64.MAX }, Deadline.none())?
     let (_, _, handle) = opened.into_parts()
     defer http.Client.close_body_quiet(move handle)
     let lines = Lines {}
     loop {
         let chunk = try { http.Client.read_body(mut handle, READ_BYTES)? } catch { error => fail http_error(error) }
-        for line in take_lines(mut lines, chunk.data) { on_result(read_result(line)?)? }
+        for line in take_lines(mut lines, chunk.data)? { on_result(read_result(line)?)? }
         if chunk.done { break }
     }
     // The last line may have no line break.
@@ -194,10 +195,10 @@ pub fn Claude.batch_results(claude: Claude, id: str, on_result: BatchResult -> (
 }
 
 /// Cuts bytes into lines.
-priv struct Lines { rest: Vec<u8> = [] }
+priv struct Lines { rest: Vec<u8> = [], most: u64 = EVENT_MAX_BYTES }
 
 /// The lines that are complete now, without empty ones.
-priv fn take_lines(mut lines: Lines, bytes: [u8]) -> Vec<str> {
+priv fn take_lines(mut lines: Lines, bytes: [u8]) -> Vec<str> fails { Error } {
     let out: Vec<str> = []
     let from: u64 = 0
     for i in 0..bytes.len {
@@ -209,6 +210,7 @@ priv fn take_lines(mut lines: Lines, bytes: [u8]) -> Vec<str> {
         from = i + 1
     }
     lines.rest.append_copy(bytes[from..bytes.len].to_vec())
+    if lines.rest.len() > lines.most { fail .Garbled { why: "a line of the results is too large" } }
     out
 }
 
@@ -259,7 +261,7 @@ pub struct Upload {
 
 /// Sends a file once, for `Source.File` in any number of requests. A large one can need a
 /// higher `claude.timeout`. After an error that leaves open whether the file is there, it isn't tried again.
-pub fn Claude.upload_file(claude: Claude, file: Upload) -> File needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Claude.upload_file(claude: Claude, file: Upload) -> File needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
     let boundary = boundary_for(file.bytes)
     fetch<File>(claude, Ask {
         method: .Post, path: "/v1/files", repeatable: false,
@@ -267,7 +269,7 @@ pub fn Claude.upload_file(claude: Claude, file: Upload) -> File needs { http.Cli
     })?
 }
 
-pub fn Claude.list_files(claude: Claude, at: Paging) -> Page<File> needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Claude.list_files(claude: Claude, at: Paging) -> Page<File> needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
     let got = fetch<Files>(claude, Ask { path: "/v1/files${query(at, "page")}" })?
     Page { items: got.data, next: got.next_page }
 }
@@ -275,39 +277,29 @@ pub fn Claude.list_files(claude: Claude, at: Paging) -> Page<File> needs { http.
 @derive(std.Json)
 priv struct Files { data: Vec<File>, next_page: Option<str> = .None }
 
-pub fn Claude.file(claude: Claude, id: str) -> File needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Claude.file(claude: Claude, id: str) -> File needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
     fetch<File>(claude, Ask { path: "/v1/files/${segment(id)?}" })?
 }
 
 /// Only a file that is `downloadable`: the API doesn't give back what you sent.
-pub fn Claude.download_file(claude: Claude, id: str) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Claude.download_file(claude: Claude, id: str) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
     let ask = Ask { path: "/v1/files/${segment(id)?}/content", max_bytes: FILE_MAX_BYTES }
     call(claude, ask, Deadline.none())?.bytes().to_vec()
 }
 
-pub fn Claude.delete_file(claude: Claude, id: str) needs { http.Client, std.sys.Clock } fails { Error } {
-    let _ = call(claude, Ask { method: .Delete, path: "/v1/files/${segment(id)?}" }, Deadline.none())?
+pub fn Claude.delete_file(claude: Claude, id: str) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    remove(claude, "/v1/files/${segment(id)?}")?
 }
 
 /// The API's own limit is 500 MB.
 priv const FILE_MAX_BYTES: u64 = 536_870_912
 
-/// A line that isn't in the file.
+/// A line that isn't in the file: no file holds its own hash. Whoever wrote the file could guess any other
+/// name, and make us look for a free one for a long time.
 priv fn boundary_for(bytes: [u8]) -> str {
-    let n: u64 = 0
-    loop {
-        let boundary = "kvasir-$n"
-        if !holds(bytes, std.bytes.of_str(boundary)) { return boundary }
-        n += 1
-    }
-}
-
-priv fn holds(bytes: [u8], what: [u8]) -> bool {
-    if what.len > bytes.len { return false }
-    for i in 0..bytes.len - what.len + 1 {
-        if bytes[i] == what[0] && bytes[i..i + what.len] == what { return true }
-    }
-    false
+    let out = std.bytes.of_str("kvasir-")
+    for byte in std.crypto.sha256(bytes) { out.push_hex(byte.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(out)
 }
 
 priv fn form(file: Upload, boundary: str) -> Vec<u8> {
