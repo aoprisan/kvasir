@@ -75,7 +75,7 @@ Package {
     name: "app"
     toolchain: "0.0.22"
     deps: [
-        Dep { name: "kvasir", source: .Git { url: "https://github.com/aoprisan/kvasir.git", rev: "PUT A COMMIT HERE" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "kvasir", source: .Git { url: "https://github.com/aoprisan/kvasir.git", tag: "v0.1.0" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
