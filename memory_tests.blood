@@ -168,3 +168,26 @@ test "no damaged command makes the memory trap" {
         assert Memory.from_json(memory.to_json())? == memory
     }
 }
+
+test "the memory works next to other tools, but not next to another `memory`" {
+    let calls = r#"{"type":"tool_use","id":"a","name":"memory","input":{"command":"view","path":"/memories","view_range":null}},{"type":"tool_use","id":"b","name":"clock","input":{}}"#
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([answer("tool_use", calls), answer("end_turn", TEXT)]) } {
+        let request = greeting()
+        request.server_tools = [.Memory]
+        request.tools = tools_of<Skill>()
+        let memory = Memory.new()
+        let _ = Claude.new("k").run_tools(mut request) { call =>
+            if call.name == "memory" { memory.run(call) } else { call.answer<Skill> { _ => Output.text("noon") } }
+        }?
+        let head = "Here're the files and directories up to 2 levels deep in /memories, excluding hidden items and node_modules:"
+        assert request.turns[2] == .User { parts: [result("a", "$head\n0B\t/memories", false), result("b", "noon", false)] }
+    }
+    let request = greeting()
+    request.server_tools = [.Memory]
+    request.tools = [Tool { name: "memory", description: "Mine", input_schema: "{}" }]
+    assert verdict(Claude.new("k"), request).contains("two tools are called `memory`")
+    request.tools = []
+    assert verdict(Claude.new("k"), request) == ""
+    request.server_tools.push(.Memory)
+    assert verdict(Claude.new("k"), request).contains("two tools are called `memory`")
+}

@@ -120,6 +120,12 @@ priv fn check_tools(request: Request) fails { Error } {
         if !std.text.lower(server.url).starts_with("https://") { fail refused("the address of the MCP server `${server.name}` has to start with https://") }
         if server.pinned is .Some(tools) && !is_list(tools) { fail refused("`pinned` of the MCP server `${server.name}` is not a JSON list") }
     }
+    // A call has only a name to say which tool it means.
+    let called: Set<str> = Set.new()
+    for tool in request.tools { if !called.insert(tool.name.clone()) { fail refused("two tools are called `${tool.name}`") } }
+    for tool in request.server_tools {
+        if text_in(server_tool_json(tool), "name") is .Some(name) && !called.insert(name.clone()) { fail refused("two tools are called `$name`") }
+    }
     let (waiting, there) = (false, !request.server_tools.is_empty())
     for tool in request.tools {
         if !tool.deferred {

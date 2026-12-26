@@ -64,6 +64,8 @@ let run = claude.run_tools(mut request) { call => memory.run(call) }?
 save(memory.to_json())?
 ```
 
+With tools of your own as well, send only the calls named `memory` there: `if call.name == "memory" { memory.run(call) } else { call.answer<Skill> { .. } }`.
+
 Keep one memory for each user, since Claude trusts what it finds there. [`examples/notes.blood`](examples/notes.blood) keeps them in a file.
 
 Answers can be a type of your own, too:

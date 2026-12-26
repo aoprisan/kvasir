@@ -5,6 +5,8 @@ namespace kvasir
 ///
 ///     let run = claude.run_tools(mut request) { call => memory.run(call) }?
 ///
+/// With tools of your own, `if call.name == "memory" { memory.run(call) } else { call.answer<Skill> { .. } }`.
+///
 /// Then keep `memory.to_json()` somewhere, and read it again with `Memory.from_json` for the next
 /// conversation. Its paths are only names: no path that Claude makes up can reach a real file.
 ///
