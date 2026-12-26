@@ -36,3 +36,7 @@ example *args:
 # An answer of the real API while it is written; needs ANTHROPIC_API_KEY and costs a little
 story *args:
     blood run story.main -- "$@"
+
+# Reviews read into a struct, from a file and in a batch; needs ANTHROPIC_API_KEY, costs a little, can take minutes
+review:
+    blood run review.main

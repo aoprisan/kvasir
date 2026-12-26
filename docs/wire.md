@@ -1,6 +1,6 @@
 # The Claude API, as far as kvasir uses it
 
-Collected on 2026-12-25. **[docs]** is platform.claude.com, **[rs]** is the behaviour of `aoprisan/rust-claude-sdk` 0.4.0. **[live]** was seen in an answer of the real API on 2026-12-26, to a request with an invalid key; no request with a valid key has been sent. Anything marked [rs] alone still has to be checked against the documentation when its milestone comes.
+Collected on 2026-12-25 and 26. **[docs]** is platform.claude.com, **[rs]** is the behaviour of `aoprisan/rust-claude-sdk` 0.4.0. **[live]** was seen in an answer of the real API on 2026-12-26, to a request with an invalid key; no request with a valid key has been sent. Anything marked [rs] alone still has to be checked against the documentation when its milestone comes.
 
 ## Request
 
@@ -18,6 +18,8 @@ Collected on 2026-12-25. **[docs]** is platform.claude.com, **[rs]** is the beha
 - A `document` block directly in an assistant message.
 - A `text` block with a non-empty `citations` in a user message, also inside a `search_result`.
 
+`Claude.check` in `rules.blood` finds these before sending.
+
 `2023-06-01` is the version before it.
 
 ## Errors [rs][live]
@@ -31,7 +33,7 @@ From `build-with-claude/streaming`, read on 2026-12-25. `"stream": true` in the 
 `message_start`, then for each block `content_block_start`, any number of `content_block_delta` and `content_block_stop`, then one or more `message_delta`, then `message_stop`. `ping`, `error` and kinds we don't know can come at any point.
 
 - `index` is the place of the block in the final `content`.
-- Deltas: `text_delta` (`text`), `thinking_delta` (`thinking`, may be empty), `signature_delta` (`signature`), `input_json_delta` (`partial_json`). `citations_delta` (`citation`) is only in [rs].
+- Deltas: `text_delta` (`text`), `thinking_delta` (`thinking`, may be empty), `signature_delta` (`signature`), `input_json_delta` (`partial_json`). `citations_delta` (`citation`).
 - `redacted_thinking`, results of server tools and `fallback` arrive whole in the start.
 - `usage` in `message_delta` is a total, not an addition.
 - The call of a strict tool can stay open, without a `content_block_stop`. **Run tools only if the stop reason is `tool_use`.**
@@ -62,10 +64,39 @@ From `agents-and-tools/tool-use/` (`handle-tool-calls`, `parallel-tool-use`, `de
 
 An error can also come as an event in an open stream. It has no status; `overloaded_error`, `api_error` and `rate_limit_error` are temporary.
 
-## Beta headers [rs]
+## Beta headers [docs]
 
 | Feature | Value |
 |---|---|
-| Fallbacks, `default` | `server-side-fallback-2026-07-01` |
-| Fallbacks, a list of models | `server-side-fallback-2026-06-01` |
+| Fallbacks, `default` or a list; a `fallback` block that is sent back | `server-side-fallback-2026-07-01` |
 | Task budgets | `task-budgets-2026-03-13` |
+| Thinking shown as updates | `thinking-display-updates-2026-08-18` |
+| Thinking shown as titles | `thinking-display-titles-2026-12-01` |
+
+Structured outputs, effort, server tools, caching, batches and files need none.
+
+## The rest of a request [docs]
+
+From the pages under `build-with-claude/` and `agents-and-tools/`, read on 2026-12-26.
+
+- *Images and documents*: `source` is `base64`, `url`, `file` (`file_id`), for documents also `text` and `content` (a list of text blocks). Citations are on for all documents of a request or for none, and not together with `output_config.format`.
+- *Search results*: `source`, `title` and `content` of text blocks, in user turns and in tool results. In a tool result, all blocks are search results or none.
+- *Caching*: `cache_control` is `{"type":"ephemeral"}`, with `"ttl":"1h"` for an hour. At most 4 marks; the one on top of the request takes one. A prompt that is too short isn't cached, without an error. Entries of an hour come before those of five minutes.
+- *Thinking*: `adaptive`, `enabled` (`budget_tokens` from 1024, less than `max_tokens`), `disabled`, `between_tools` (Sonnet 5.5). *Effort*: `output_config.effort`. *Task budget*: `output_config.task_budget`, from 20,000 tokens.
+- *Fallbacks*: `"default"` or 1 to 3 entries. Not in batches.
+- *System messages in `messages`*: right after a user turn, and last or before an assistant turn. Not on every model.
+- *Server tools*: `web_search_20260318`, `web_fetch_20260318`, `code_execution_20260521`. Haiku 4.5 needs older ones.
+- *Structured outputs*: every object has `additionalProperties: false`. Recursion, `oneOf`, numeric limits and nullable types are refused. Only an answer that ends with `end_turn` has to fit.
+
+## Other endpoints [docs]
+
+| | |
+|---|---|
+| `POST /v1/messages/count_tokens` | takes `messages, model, cache_control, output_config, speed, system, thinking, tool_choice, tools`; gives `input_tokens`. No server tools, and no `url` or `file` sources |
+| `GET /v1/models`, `/v1/models/{id}` | `capabilities` is a tree of `{"supported": bool}` |
+| `POST`, `GET /v1/messages/batches`, `GET`, `DELETE /{id}`, `POST /{id}/cancel`, `GET /{id}/results` | up to 100,000 requests or 256 MB; `custom_id` is 1 to 64 of `a-zA-Z0-9_-`; results as JSON lines in any order |
+| `POST`, `GET /v1/files`, `GET`, `DELETE /{id}`, `GET /{id}/content` | up to 500 MB, as a form with `file` and `expires_in_seconds` (3600 to 7,776,000). Only files that Claude made can be downloaded |
+
+Lists take `limit` (1 to 1000, 20 if missing). Models and batches go on with `after_id` and give `data, has_more, first_id, last_id`; files go on with `page` and give `data, next_page`.
+
+Not on the pages: whether `count_tokens` refuses the other fields of a message or ignores them. We leave them out.

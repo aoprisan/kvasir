@@ -1,0 +1,192 @@
+namespace kvasir
+
+priv const BATCH: str = r#"{"id":"msgbatch_1","type":"message_batch","processing_status":"ended","request_counts":{"processing":0,"succeeded":1,"errored":1,"canceled":0,"expired":0},"ended_at":"2026-12-26T10:00:00Z","created_at":"2026-12-26T09:00:00Z","expires_at":"2026-12-27T09:00:00Z","cancel_initiated_at":null,"results_url":"https://x"}"#
+priv const FILE: str = r#"{"id":"file_1","type":"file","filename":"a.pdf","mime_type":"application/pdf","size_bytes":3,"created_at":"x","downloadable":false,"expires_at":null}"#
+priv const MODEL: str = r#"{"type":"model","id":"claude-haiku-5-5","display_name":"Claude Haiku 5.5","created_at":"x","lifecycle":"active","max_input_tokens":1000000,"max_tokens":128000,"capabilities":{"image_input":{"supported":true},"effort":{"supported":true,"max":{"supported":false}},"batch":null}}"#
+
+priv fn ok(body: str) -> Step {
+    Step { reply: .Ok { status: 200, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) } }
+}
+
+/// The method and the address of every request that was sent.
+priv fn sent() -> Vec<str> needs { http.ClientStubCtrl } {
+    let all: Vec<str> = []
+    for req in http.ClientStubCtrl.requests() { all.push("${req.method} ${req.url.replace(BASE_URL, "")}") }
+    all
+}
+
+test "counting tokens sends only what that endpoint takes" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([ok(r#"{"input_tokens":14}"#)]) } {
+        let request = Request.new("m", 9)
+        request.user("Hi")
+        request.system = "s"
+        request.effort = .Some(.Low)
+        request.task_budget = .Some(20_000)
+        request.stop_sequences = ["x"]
+        request.container = .Some("c")
+        request.fallbacks = .Some(.Default)
+        assert Claude.new("k").count_tokens(request)? == 14
+        assert sent() == ["Method.Post /v1/messages/count_tokens"]
+        let all = http.ClientStubCtrl.requests()
+        assert all[0].body == http.ClientBody.Json { data: r#"{"model":"m","system":"s","messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]}],"output_config":{"effort":"low"}}"# }
+    }
+}
+
+test "models, page by page" {
+    let steps: Vec<Step> = [
+        ok("{\"data\":[$MODEL],\"has_more\":true,\"first_id\":\"a\",\"last_id\":\"claude-haiku-5-5\"}"),
+        ok("{\"data\":[],\"has_more\":false,\"first_id\":\"z\",\"last_id\":\"z\"}"),
+        ok(MODEL),
+        ok(r#"{"id":"m","capabilities":null}"#),
+    ]
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script(move steps) } {
+        let claude = Claude.new("k")
+        let at = Paging { limit: .Some(1) }
+        let first = claude.list_models(at)?
+        assert first.items.len() == 1
+        at.after = first.next.clone()
+        assert claude.list_models(at)? == Page { items: [], next: .None }
+        let model = claude.model("claude haiku/?")?
+        assert model.max_input_tokens == .Some(1_000_000)
+        assert model.supports(["image_input"])
+        assert model.supports(["effort"])
+        assert !model.supports(["effort", "max"])
+        assert !model.supports(["effort", "low"])
+        assert !model.supports(["batch"])
+        assert !claude.model("m")?.supports(["image_input"])
+        assert sent() == [
+            "Method.Get /v1/models?limit=1", "Method.Get /v1/models?limit=1&after_id=claude-haiku-5-5",
+            "Method.Get /v1/models/claude%20haiku%2F%3F", "Method.Get /v1/models/m",
+        ]
+    }
+}
+
+test "a batch from beginning to end" {
+    let steps: Vec<Step> = [ok(BATCH), ok(BATCH), ok("{\"data\":[$BATCH],\"has_more\":false}"), ok(BATCH), ok("{}")]
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script(move steps) } {
+        let claude = Claude.new("k")
+        let request = greeting()
+        request.task_budget = .Some(20_000)
+        let batch = claude.create_batch([Entry { id: "a-1", request }, Entry { id: "b_2", request: greeting() }])?
+        assert batch.is_ended()
+        assert batch.request_counts.errored == 1
+        assert claude.batch(batch.id)? == batch
+        assert claude.list_batches(Paging {})?.items.len() == 1
+        let _ = claude.cancel_batch(batch.id)?
+        claude.delete_batch(batch.id)?
+        assert sent() == [
+            "Method.Post /v1/messages/batches", "Method.Get /v1/messages/batches/msgbatch_1", "Method.Get /v1/messages/batches",
+            "Method.Post /v1/messages/batches/msgbatch_1/cancel", "Method.Delete /v1/messages/batches/msgbatch_1",
+        ]
+        let all = http.ClientStubCtrl.requests()
+        assert all[0].headers.get("anthropic-beta") == .Some("task-budgets-2026-03-13")
+        assert all[0].body is .Json { data } && data.ends_with(",{\"custom_id\":\"b_2\",\"params\":${greeting().to_json()}}]}")
+    }
+}
+
+test "a batch the API would refuse is not sent" {
+    let hot = greeting()
+    hot.extra.push(("temperature", "1"))
+    let other = greeting()
+    other.fallbacks = .Some(.Default)
+    let cases: Vec<(Vec<Entry>, str)> = [
+        ([Entry { id: "a", request: greeting() }, Entry { id: "a", request: greeting() }], "entries[1]"),
+        ([Entry { id: "a b", request: greeting() }], "entries[0]"),
+        ([Entry { id: "", request: greeting() }], "1 to 64"),
+        ([Entry { id: "a", request: hot }], "entries[0]: `temperature`"),
+        ([Entry { id: "a", request: other }], "fallbacks"),
+    ]
+    for (entries, about) in cases {
+        let .Err(error) = try batch_json(Claude.new("k"), entries) else { return assert false }
+        assert error is .Setup { why } && why.contains(about)
+    }
+}
+
+test "the results of a batch come one by one, wherever the bytes are cut" {
+    let text = "{\"custom_id\":\"ă\",\"result\":{\"type\":\"succeeded\",\"message\":$DONE}}\n{\"custom_id\":\"b\",\"result\":{\"type\":\"errored\",\"error\":{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"x\"},\"request_id\":\"r\"}}}\r\n\n{\"custom_id\":\"c\",\"result\":{\"type\":\"canceled\"}}\n{\"custom_id\":\"d\",\"result\":{\"type\":\"expired\"}}\n{\"custom_id\":\"e\",\"result\":{\"type\":\"new\"}}"
+    let bytes = std.bytes.of_str(text)
+    let whole: Vec<str> = []
+    let once = Lines {}
+    for line in take_lines(mut once, bytes) { whole.push(line.clone()) }
+    assert whole.len() == 4
+    for cut in 0..bytes.len() + 1 {
+        let lines = Lines {}
+        let got = take_lines(mut lines, bytes[0..cut])
+        for line in take_lines(mut lines, bytes[cut..bytes.len()]) { got.push(line.clone()) }
+        assert got == whole
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(7)), std.sys.Clock.Test, Script([ok(text)]) } {
+        let got: Vec<BatchResult> = []
+        Claude.new("k").batch_results("msgbatch_1") { result => got.push(result.clone()) }?
+        assert sent() == ["Method.Get /v1/messages/batches/msgbatch_1/results"]
+        assert got.len() == 5
+        assert got[0] == BatchResult { id: "ă", outcome: .Succeeded { message: read_message(DONE, .None)? } }
+        assert got[1].outcome is .Errored { failure } && failure.kind == "overloaded_error"
+        assert got[2].outcome is .Canceled
+        assert got[3].outcome is .Expired
+        assert got[4].outcome is .Other { kind } && kind == "new"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([ok(text[0..100])]) } {
+        let result = try Claude.new("k").batch_results("b") { _ => () }
+        assert result is .Err(.Garbled { .. })
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a file is sent as a form, and its id used from then on" {
+    let steps: Vec<Step> = [ok(FILE), ok("{\"data\":[$FILE],\"next_page\":\"page_2\"}"), ok(FILE), ok("\u{0}bytes"), ok(r#"{"id":"file_1","type":"file_deleted"}"#)]
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script(move steps) } {
+        let claude = Claude.new("k")
+        let file = claude.upload_file(Upload { filename: "a\"\r\n.pdf", media_type: "application/pdf", bytes: std.bytes.of_str("x kvasir-0 y"), expires_in_seconds: .Some(3600) })?
+        assert file.id == "file_1"
+        let page = claude.list_files(Paging { limit: .Some(5), after: .Some("page_1") })?
+        assert page.next == .Some("page_2")
+        assert claude.file(file.id)? == file
+        assert claude.download_file(file.id)? == std.bytes.of_str("\u{0}bytes")
+        claude.delete_file(file.id)?
+        assert sent() == [
+            "Method.Post /v1/files", "Method.Get /v1/files?limit=5&page=page_1", "Method.Get /v1/files/file_1",
+            "Method.Get /v1/files/file_1/content", "Method.Delete /v1/files/file_1",
+        ]
+        let all = http.ClientStubCtrl.requests()
+        assert all[0].headers.get("content-type") == .Some("multipart/form-data; boundary=kvasir-1")
+        let .Bytes { data } = all[0].body else { return assert false }
+        assert std.text.from_utf8_lossy(data) == "--kvasir-1\r\nContent-Disposition: form-data; name=\"expires_in_seconds\"\r\n\r\n3600\r\n--kvasir-1\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a%22%0D%0A.pdf\"\r\nContent-Type: application/pdf\r\n\r\nx kvasir-0 y\r\n--kvasir-1--\r\n"
+    }
+}
+
+test "what may exist already is not made twice" {
+    let entries: Vec<Entry> = [Entry { id: "a", request: greeting() }]
+    for first in [broken(.Transport { detail: "reset" }), status(500, []), status(504, [])] {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([first.clone(), ok(BATCH)]) } {
+            let result = try Claude.new("k").create_batch(entries)
+            assert result is .Err(_)
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+    // The API was too busy to take it, so there is nothing yet.
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([status(529, []), ok(BATCH)]) } {
+        assert Claude.new("k").create_batch(entries)?.id == "msgbatch_1"
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+    // Asking for something can always go again.
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([broken(.Transport { detail: "reset" }), ok(BATCH)]) } {
+        assert Claude.new("k").batch("b")?.id == "msgbatch_1"
+    }
+}
+
+test "an id can't leave its place in the address, and an answer that doesn't fit is garbled" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([ok("[]"), ok(FILE)]) } {
+        let claude = Claude.new("k")
+        for id in ["", " ", "..", "."] {
+            let result = try claude.file(id)
+            assert result is .Err(.Setup { .. })
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+        let result = try claude.file("a")
+        assert result is .Err(.Garbled { .. })
+        let _ = claude.file("../v1/x?y")?
+        assert sent()[1] == "Method.Get /v1/files/..%2Fv1%2Fx%3Fy"
+    }
+}

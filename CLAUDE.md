@@ -28,6 +28,10 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - `tools.blood`: `run_tools`, `Call`, `Output` and `Run`. The steps on `Request` are pure.
 - `schema.blood`: the derives `Tools` and `Schema`, which write JSON Schema. `std.Json` reads the values.
 - `tools/refusals.sh`: tools that must not compile, and the message for each. A new refusal gets a case there.
+- `parts.blood`: the kinds of content and settings of a request, and their JSON. Names with dates in them are here.
+- `rules.blood`: `check`, what the API would refuse anyway. Pure.
+- `ask.blood`: `Claude.ask<T>`, `Request.typed`, `Message.read`.
+- `endpoints.blood`: counting tokens, models, batches, files.
 - `error.blood`: `Error` and `Failure`.
 - `docs/wire.md`: headers, errors, retries and the 2026-10-21 rules, with their sources.
 
@@ -67,5 +71,8 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - `http.ClientFetch` buffers the whole body in `open`; `http.Client.Live` and `http.Client.Reactor` stream.
 - `http.SseParser` refuses a line over 1 MiB, so a single event can't be larger.
 - Two `blood build` at once in one workspace can fail with "source was superseded by a newer owner".
+- `==` on an enum field of a list element was refused once ("borrowed register defined by a non-borrowing op"); `is` works. It did not happen again in a small example.
+- A `std.json.Cursor` can't be replaced by its own child in a loop ("LenderKilled"): walk down by recursion.
+- A list literal bound with `let` is an array, not a `Vec`: `let steps: Vec<Step> = [...]`.
 - `blood lint` without names also reports on the `http` package. `just lint` names our files.
 
