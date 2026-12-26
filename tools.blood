@@ -67,6 +67,22 @@ pub fn Claude.run_tools_by(claude: Claude, mut request: Request, limits: Limits,
     tool_loop(mut request, limits, handler) { asked => claude.create_by(asked, limits.deadline)? }?
 }
 
+/// `run_tools_by` that runs up to `at_once` calls of one answer at the same time, on other threads. For tools
+/// that wait a lot and don't depend on each other, such as lookups: Claude can ask for a change and for a
+/// look at the result in one answer, and here nothing says which comes first.
+///
+/// `handler` can't change your variables, and can't fail: tell Claude what went wrong with `Output.error`.
+/// `run_calls_at_once` does the same in a loop of your own, also between streams.
+pub fn Claude.run_tools_at_once(claude: Claude, mut request: Request, limits: Limits, at_once: u64, handler: |Call| -> Output from {}) -> Run needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    request.run_calls_at_once(at_once, handler)
+    let tally = Tally {}
+    loop {
+        let message = claude.create_by(request, limits.deadline)?
+        if tally.take(mut request, message, limits) is .Some(run) { return run }
+        request.run_calls_at_once(at_once, handler)
+    }
+}
+
 /// `run_tools_by` that calls `on_event` while Claude writes, as `stream` does. `handler` runs between two
 /// answers, never during one. If a stream breaks off, nothing of that answer is in the request.
 /// The two can't change the same variable of yours.
@@ -77,21 +93,30 @@ pub fn Claude.stream_tools(claude: Claude, mut request: Request, limits: Limits,
 /// The loop; `answer` gets the next message.
 priv fn tool_loop(mut request: Request, limits: Limits, handler: Call -> Output fails E, answer: Request -> Message fails E) -> Run fails { E } {
     request.run_calls(handler)?
-    let requests: u32 = 0
-    let usage = Usage {}
+    let tally = Tally {}
     loop {
         let message = answer(request)?
-        requests += 1
-        add_usage(mut usage, message.usage)
-        request.reply(message)
-        let more = match message.stop_reason {
-            .Some(.ToolUse) => has_calls(message),
-            .Some(.PauseTurn) => true,
-            _ => false,
-        }
-        if !more || requests >= limits.max_requests { return Run { message, requests, usage, finished: !more } }
+        if tally.take(mut request, message, limits) is .Some(run) { return run }
         request.run_calls(handler)?
     }
+}
+
+/// What the answers of a loop add up to.
+@derive(Copy)
+priv struct Tally { requests: u32 = 0, usage: Usage = Usage {} }
+
+/// Adds an answer to the request. Returns how the loop ended, if it did.
+priv fn Tally.take(mut tally: Tally, mut request: Request, message: Message, limits: Limits) -> Option<Run> {
+    tally.requests += 1
+    add_usage(mut tally.usage, message.usage)
+    request.reply(message)
+    let more = match message.stop_reason {
+        .Some(.ToolUse) => has_calls(message),
+        .Some(.PauseTurn) => true,
+        _ => false,
+    }
+    if more && tally.requests < limits.max_requests { return .None }
+    .Some(Run { message: message.clone(), requests: tally.requests, usage: tally.usage, finished: !more })
 }
 
 priv fn has_calls(message: Message) -> bool {
@@ -120,6 +145,31 @@ pub fn Request.run_calls(mut request: Request, handler: Call -> Output fails E) 
         let output = handler(call)?
         add_result(mut request, call.id, output)
     }
+}
+
+/// `run_calls` with up to `at_once` calls at the same time; 0 counts as 1. The results are in the order of
+/// the calls. See `Claude.run_tools_at_once`.
+pub fn Request.run_calls_at_once(mut request: Request, at_once: u64, handler: |Call| -> Output from {}) needs { std.tasks.Tasks } {
+    let calls = request.calls()
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let done: Vec<(u64, Output)> = []
+    scope {
+        let workers: Vec<std.tasks.Task<Vec<(u64, Output)>, std.tasks.NoError>> = []
+        for _ in 0..std.num.min(calls.len(), std.num.max(at_once, 1)) {
+            workers.push(fork {
+                let mine: Vec<(u64, Output)> = []
+                loop {
+                    let i = next.fetch_add(1, .AcqRel)
+                    if i >= calls.len() { break }
+                    mine.push((i, handler(calls[i])))
+                }
+                mine
+            })
+        }
+        for worker in move workers { done.append_cloned(std.tasks.Task.join_ok(move worker)) }
+    }
+    done.sort_by { a, b => a.0.cmp(b.0) }
+    for (i, output) in done { add_result(mut request, calls[i].id, output) }
 }
 
 /// Answers the calls of the last answer with an error, without running them, to go on with something else. The API refuses a

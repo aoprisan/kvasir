@@ -30,6 +30,7 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - `damage_tests.blood`: thousands of damaged answers and streams. An error is fine, a trap is not.
 - `tools.blood`: `run_tools`, `stream_tools`, `Call`, `Output` and `Run`. The steps on `Request` are pure.
 - `mcp.blood`: `McpServer`, `Request.defer_tools`, and what the API would refuse about them. Pure.
+- `memory.blood`: `Memory`, which does what the memory tool asks for. Pure, and never the file system (ADR 0011).
 - `schema.blood`: the derives `Tools` and `Schema`, which write JSON Schema. `std.Json` reads the values.
 - `tools/refusals.sh`: tools that must not compile, and the message for each. A new refusal gets a case there.
 - `parts.blood`: the kinds of content and settings of a request, and their JSON. Names with dates in them are here.
@@ -81,5 +82,7 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - A `std.json.Cursor` can't be replaced by its own child in a loop ("LenderKilled"): walk down by recursion.
 - A list literal bound with `let` is an array, not a `Vec`: `let steps: Vec<Step> = [...]`.
 - `std.Redacted` has no `Eq`, so a struct with one can't derive it. `Token` in `mcp.blood` wraps it.
+- A closure that calls a closure parameter can't go to `std.tasks` ("parallel callbacks can only read captures"), so `for_n_bounded(n, 4) { i => handler(calls[i]) }` is refused in a function that gets `handler`. `fork { handler(..) }` works, and so does passing `handler` itself to `par_map`.
+- An open `fails E` of a closure parameter can only be passed on with `?`, never caught. That is why a handler of `run_tools_at_once` can't fail.
 - `blood lint` without names also reports on the `http` package. `just lint` names our files.
 

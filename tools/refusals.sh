@@ -78,5 +78,23 @@ expect enum-with-fields 'A: only an enum without fields has a schema' <<'CODE'
 @derive(std.Json, kvasir.Schema) enum Case { A { x: u64 }, B }
 CODE
 
+# Calls at the same time can't change one variable, and nothing would stop for an error of theirs.
+at_once='fn case(mut request: kvasir.Request) needs { std.tasks.Tasks }'
+expect at-once 'ok: check' <<CODE
+$at_once { request.run_calls_at_once(4) { call => kvasir.Output.text(call.name) } }
+CODE
+expect at-once-changes-a-variable 'parallel callbacks can only read captures' <<CODE
+$at_once {
+    let memory = kvasir.Memory.new()
+    request.run_calls_at_once(4) { call => memory.run(call) }
+}
+CODE
+expect at-once-fails 'handle this failure inside the callback' <<CODE
+struct Bad {}
+$at_once fails { Bad } {
+    request.run_calls_at_once(4) { _ => fail Bad {} }
+}
+CODE
+
 [ "$failed" = 0 ] || exit 1
 echo "refusals: ok"

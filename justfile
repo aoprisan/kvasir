@@ -38,6 +38,10 @@ example *args:
 story *args:
     blood run story.main -- "$@"
 
+# Claude keeps notes between runs, in notes.json; needs ANTHROPIC_API_KEY and costs a little
+notes *args:
+    blood run notes.main -- "$@"
+
 # Reviews read into a struct, from a file and in a batch; needs ANTHROPIC_API_KEY, costs a little, can take minutes
 review:
     blood run review.main

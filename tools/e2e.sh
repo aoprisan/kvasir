@@ -2,6 +2,7 @@
 # Builds the examples and runs them against fake_claude.py. The chat is once answered, once refused, and
 # once refused at first and answered on the retry. The story has to show its first piece while the server
 # still holds back the rest. The review goes through files, typed answers and a batch.
+# The notes are written in one run and read in the next.
 set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
@@ -14,6 +15,7 @@ python3 tools/fake_claude.py 8094 200 0 "$tmp/go" & pids="$pids $!"
 blood build chat.main -o "$tmp/example"
 blood build story.main -o "$tmp/story"
 blood build review.main -o "$tmp/review"
+blood build notes.main -o "$tmp/notes"
 sleep 1
 export NO_PROXY=127.0.0.1 ANTHROPIC_API_KEY=test
 ANTHROPIC_BASE_URL=http://127.0.0.1:8097 "$tmp/example" > "$tmp/out"
@@ -41,4 +43,14 @@ cat "$tmp/out"
 grep -q 'about 21 tokens' "$tmp/out"
 grep -q 'first: 5 of 5, liked the bread' "$tmp/out"
 grep -q 'second: 4 of 5, liked the view, the waiters' "$tmp/out"
+export KVASIR_NOTES="$tmp/notes.json"
+ANTHROPIC_BASE_URL=http://127.0.0.1:8097 "$tmp/notes" > "$tmp/out"
+grep -q 'Noted.' "$tmp/out"
+ANTHROPIC_BASE_URL=http://127.0.0.1:8097 "$tmp/notes" > "$tmp/out"
+cat "$tmp/out"
+grep -q 'I remember: likes tea' "$tmp/out"
+# A file that is broken must not be taken for an empty memory, and overwritten.
+echo '{"/memories/tea' > "$KVASIR_NOTES"
+if ANTHROPIC_BASE_URL=http://127.0.0.1:8097 "$tmp/notes" 2> "$tmp/err"; then echo "the broken notes were not reported"; exit 1; fi
+grep -q '{"/memories/tea' "$KVASIR_NOTES"
 echo "e2e: ok"
