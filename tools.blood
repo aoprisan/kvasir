@@ -102,6 +102,7 @@ priv fn tool_loop(mut request: Request, limits: Limits, handler: Call -> Output 
 }
 
 /// What the answers of a loop add up to.
+@derive(Copy)
 priv struct Tally { requests: u32 = 0, usage: Usage = Usage {} }
 
 /// Adds an answer to the request. Returns how the loop ended, if it did.
@@ -115,7 +116,7 @@ priv fn Tally.take(mut tally: Tally, mut request: Request, message: Message, lim
         _ => false,
     }
     if more && tally.requests < limits.max_requests { return .None }
-    .Some(Run { message: message.clone(), requests: tally.requests, usage: tally.usage.clone(), finished: !more })
+    .Some(Run { message: message.clone(), requests: tally.requests, usage: tally.usage, finished: !more })
 }
 
 priv fn has_calls(message: Message) -> bool {

@@ -44,10 +44,15 @@ test "results are in the order of the calls, whichever is done first" {
         request.turns.push(.User { parts: [result("t1", "old", false), .Text { text: "And?" }] })
         let same = request.clone()
         let prefix = "ran "
+        let last_is_done = std.sync.WaitFlag.new()
         request.run_calls_at_once(8) { call =>
-            if call.name == "n0" { let _ = try std.tasks.sleep(std.time.millis(30)) }
-            if call.name == "n2" { Output.error("broken") } else { Output.text("$prefix${call.name}") }
+            if call.name == "n2" {
+                last_is_done.notify_all()
+                return Output.error("broken")
+            }
+            if last_is_done.wait_timeout(5_000_000_000) { Output.text("$prefix${call.name}") } else { Output.error("too late") }
         }
+        std.sync.WaitFlag.close(move last_is_done)
         assert request.turns[2] == .User { parts: [result("t1", "old", false), result("t0", "ran n0", false), result("t2", "broken", true), .Text { text: "And?" }] }
         // Nothing is left to run.
         request.run_calls_at_once(8) { _ => Output.error("again") }
