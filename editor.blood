@@ -1,0 +1,246 @@
+/// The text editor tool: files of this machine that Claude reads and changes.
+namespace kvasir
+
+/// Does what Claude asks for with `ServerTool.TextEditor`, in one directory.
+///
+///     let editor = kvasir.Editor.new("/work")?
+///     request.server_tools.push(editor.tool())
+///     let run = claude.run_tools(mut request) { call => editor.run(call) { edit => ask_me(edit) }? }?
+///
+/// No path leads out of the directory, also not by a symbolic link. That holds against Claude alone: another
+/// program, or a command of `Shell`, that swaps a directory for a link just before a file is written can still
+/// lead it elsewhere. What is in the directory counts too: a build file or a Git hook that Claude writes is a
+/// program that you run later.
+@derive(Eq, Show)
+pub struct Editor {
+    priv root: str
+    /// How much of a file Claude sees at once. It reads longer files in parts.
+    pub view_bytes: u64 = 16_000
+    /// Files over this can't be opened or made.
+    pub max_file_bytes: u64 = 1_000_000
+}
+
+/// What Claude wants to do. `path` begins at the directory of the editor, and symbolic links in it are already
+/// followed. Paths and texts are what a model wrote: escape control characters before you show them on a
+/// terminal.
+@derive(Eq, Show)
+pub enum Edit {
+    /// Reads a file or lists a directory. What is in it goes to the API.
+    View { path: str }
+    /// A new file, with its directories if they aren't there.
+    Create { path: str, text: str }
+    /// The whole text of the file, before and after.
+    Change { path: str, before: str, after: str }
+}
+
+/// `dir` has to be there. Fails with `Setup` if it isn't.
+pub fn Editor.new(dir: str) -> Editor needs { std.sys.Fs } fails { Error } {
+    try {
+        let root = std.sys.Fs.resolve(dir)?
+        if std.sys.Fs.stat(root)?.kind != .Dir { fail refused("the editor needs a directory") }
+        Editor { root }
+    } catch {
+        std.sys.IoError { .. } => fail refused("the directory of the editor can't be opened"),
+        _ => ?,
+    }
+}
+
+/// The tool for `Request.server_tools`.
+pub fn Editor.tool(editor: Editor) -> ServerTool { .TextEditor { max_characters: .Some(editor.view_bytes) } }
+
+/// Does what a call named "str_replace_based_edit_tool" asks for, if `approve` says `Yes` to it. What can't be
+/// done is an error that Claude reads, and changes nothing. `approve` is asked only about what can be done.
+///
+/// If the file changes while `approve` thinks, nothing is written. An error of `approve` ends the tool loop.
+pub fn Editor.run(editor: Editor, call: Call, approve: Edit -> Approval fails E) -> Output needs { std.sys.Fs } fails { E } {
+    if call.name != "str_replace_based_edit_tool" { return Output.error("there is no tool with this name") }
+    let order = try { std.json.decode<Order>(call.input)? } catch { bad => return Output.error("the input doesn't fit: ${bad.format()}") }
+    let plan = match try editor.plan(order) { .Ok(plan) => plan, .Err(no) => return Output.error(no.why) }
+    match approve(plan.edit)? {
+        .Yes => {},
+        .No { why } => return not_allowed(why),
+    }
+    match try editor.carry_out(order, plan) { .Ok(text) => Output.text(text), .Err(no) => Output.error(no.why) }
+}
+
+/// `says` is for Claude, once it is done.
+priv struct Plan { edit: Edit, says: str }
+
+priv fn Editor.plan(editor: Editor, order: Order) -> Plan needs { std.sys.Fs } fails { No } {
+    let asked = needed(order.path, "path")?
+    let path = editor.inside(asked)?
+    let name = editor.name_of(path)
+    match order.command {
+        "view" => {
+            // Read only after a yes.
+            if !there(path)? { fail not_there(name) }
+            Plan { edit: .View { path: name }, says: "" }
+        },
+        "create" => {
+            let text = needed(order.file_text, "file_text")?
+            editor.fits(text)?
+            if there(path)? {
+                let before = editor.read(path, name)?
+                return Plan { edit: .Change { path: name.clone(), before, after: text }, says: "The file $name was replaced." }
+            }
+            Plan { edit: .Create { path: name.clone(), text }, says: "File created successfully at: $name" }
+        },
+        "str_replace" => {
+            let before = editor.read(path, name)?
+            let old = like(before, needed(order.old_str, "old_str")?)
+            let (after, near) = replace_once(name, before, old, like(before, order.new_str ?? ""))?
+            editor.fits(after)?
+            Plan { edit: .Change { path: name, before, after }, says: "The file has been edited.$near" }
+        },
+        "insert" => {
+            let before = editor.read(path, name)?
+            let .Some(line) = order.insert_line else { fail No { why: "Error: `insert_line` is missing" } }
+            let text = like(before, needed(order.insert_text, "insert_text")?)
+            let after = insert_after(before, line, text)?
+            editor.fits(after)?
+            Plan { edit: .Change { path: name.clone(), before, after }, says: "The file $name has been edited." }
+        },
+        other => fail No { why: "Error: there is no command `$other`" },
+    }
+}
+
+/// The file may have changed since it was planned: approving can take minutes.
+priv fn Editor.carry_out(editor: Editor, order: Order, plan: Plan) -> str needs { std.sys.Fs } fails { No } {
+    let path = editor.inside(needed(order.path, "path")?)?
+    let name = editor.name_of(path)
+    let other = No { why: "Error: $name was changed by someone else in the meantime. Nothing was written, look at it again." }
+    match plan.edit {
+        .View { path: seen } => {
+            if name != seen { fail other }
+            if file_kind(path, name)? is .Dir { return editor.list(path, name)? }
+            view_text(name, editor.read(path, name)?, order.view_range, editor.view_bytes)?
+        },
+        .Create { path: seen, text } => {
+            if name != seen || there(path)? { fail other }
+            try {
+                std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+                std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+            } catch {
+                std.sys.IoError { kind, .. } => fail io_no(kind, name),
+                std.NotFound { .. } => fail not_there(name),
+            }
+            plan.says.clone()
+        },
+        .Change { path: seen, before, after } => {
+            if name != seen || editor.read(path, name)? != before { fail other }
+            // Replaces the file in one step, and keeps its permissions.
+            try { std.sys.Fs.write(path, std.bytes.of_str(after))? } catch { std.sys.IoError { kind, .. } => fail io_no(kind, name) }
+            plan.says.clone()
+        },
+    }
+}
+
+/// The real path, with all links followed, if it is in the directory.
+priv fn Editor.inside(editor: Editor, asked: str) -> str needs { std.sys.Fs } fails { No } {
+    for byte in std.bytes.of_str(asked) { if byte < 32 || byte == 127 { fail No { why: "Error: `path` can't contain control characters" } } }
+    let path = if asked.is_empty() { editor.root.clone() } else if std.path.is_abs(asked) { asked.clone() } else { std.path.join(editor.root, asked) }
+    // A slash at the end is fine for a directory, and for a file it would only be confusing.
+    while path.len() > 1 && path.ends_with("/") { path = path.strip_suffix("/") ?? "/" }
+    let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { kind, .. } => fail io_no(kind, asked) }
+    if editor.root != "/" && !is_in(real, editor.root) { fail No { why: "Error: $asked is outside of the directory of this tool. Use a path that begins there, such as `src/main.c`, or `.` for the directory itself." } }
+    real
+}
+
+/// The path as Claude and `approve` see it.
+priv fn Editor.name_of(editor: Editor, path: str) -> str {
+    if path == editor.root { return "." }
+    let skip = if editor.root == "/" { 1 } else { editor.root.len() + 1 }
+    path[skip..path.len()].clone()
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } fails { No } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { kind, .. } => fail io_no(kind, "the path") }
+}
+
+priv fn file_kind(path: str, name: str) -> std.sys.FileKind needs { std.sys.Fs } fails { No } {
+    try { std.sys.Fs.stat(path)?.kind } catch { std.sys.IoError { kind, .. } => fail io_no(kind, name) }
+}
+
+priv fn Editor.read(editor: Editor, path: str, name: str) -> str needs { std.sys.Fs } fails { No } {
+    try {
+        let stat = std.sys.Fs.stat(path)?
+        if stat.kind == .Dir { fail No { why: "Error: $name is a directory" } }
+        if stat.kind != .File { fail No { why: "Error: $name is not a regular file" } }
+        if stat.len > editor.max_file_bytes { fail No { why: "Error: $name has ${stat.len} bytes, and the most is ${editor.max_file_bytes}" } }
+        std.sys.Fs.read_regular_bounded_nofollow(path, editor.max_file_bytes)?.to_str()?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_no(kind, name),
+        std.Malformed { .. } => fail No { why: "Error: $name is not a text file" },
+        _ => ?,
+    }
+}
+
+priv fn Editor.fits(editor: Editor, text: str) fails { No } {
+    if text.len() > editor.max_file_bytes { fail No { why: "Error: this would make a file of ${text.len()} bytes, and the most is ${editor.max_file_bytes}" } }
+}
+
+priv const MAX_LISTED: u64 = 1_000
+
+/// Two levels, without what is hidden. A link is named, and not followed.
+priv fn Editor.list(editor: Editor, path: str, name: str) -> str needs { std.sys.Fs } fails { No } {
+    let out = "Here're the files and directories up to 2 levels deep in $name, excluding hidden items and node_modules:"
+    let count: u64 = 0
+    let start = if name == "." { "" } else { "$name/" }
+    for entry in entries(path, name)? {
+        if count >= MAX_LISTED { break }
+        count += 1
+        out.push("\n$start${entry.name}${tail_of(entry.kind)}")
+        if entry.kind != .Dir { continue }
+        // One that can't be opened is no reason to hide the others.
+        let below = try { entries(std.path.join(path, entry.name), name)? } catch { No { .. } => [] }
+        for deeper in below {
+            if count >= MAX_LISTED { break }
+            count += 1
+            out.push("\n$start${entry.name}/${deeper.name}${tail_of(deeper.kind)}")
+        }
+    }
+    if count >= MAX_LISTED { out.push("\n(cut off here, after $MAX_LISTED entries: look into a directory by itself)") }
+    out
+}
+
+priv fn entries(path: str, name: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { No } {
+    let all = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { kind, .. } => fail io_no(kind, name) }
+    all.sort_by { a, b => a.name.cmp(b.name) }
+    all.filter { entry => !entry.name.starts_with(".") && entry.name != "node_modules" }
+}
+
+priv fn tail_of(kind: std.sys.FileKind) -> str { match kind { .Dir => "/", .Symlink => " (a link)", _ => "" } }
+
+priv fn not_there(name: str) -> No { No { why: "Error: File not found: $name" } }
+
+priv fn io_no(kind: std.sys.IoKind, name: str) -> No {
+    match kind {
+        .NotFound => not_there(name),
+        .Denied => No { why: "Error: Permission denied: $name" },
+        .NotDir | .Exists => No { why: "Error: a part of the path $name is a file, not a directory" },
+        .IsDir => No { why: "Error: $name is a directory" },
+        _ => No { why: "Error: $name can't be read or written" },
+    }
+}
+
+/// `text` with the line breaks of a file from Windows, if `file` is one: Claude writes only "\n".
+priv fn like(file: str, text: str) -> str {
+    let breaks = std.text.count(file, "\n")
+    if breaks == 0 || std.text.count(file, "\r\n") != breaks || text.contains("\r") { return text.clone() }
+    std.text.replace(text, "\n", "\r\n")
+}
+
+/// Inserts whole lines. The end of the file stays as it is, with or without a line break.
+priv fn insert_after(text: str, line: i64, added: str) -> str fails { No } {
+    let count = lines_of(text).len()
+    if line < 0 || line.to_u64() > count { fail wrong_line(line, count) }
+    if added.is_empty() { return text.clone() }
+    let at: u64 = 0
+    for _ in 0..line.to_u64() {
+        at = match std.text.find_sub_in(text, at, text.len(), "\n") { .Some(end) => end + 1, .None => text.len() }
+    }
+    let nl = like(text, "\n")
+    let before = if at > 0 && !text[0..at].ends_with("\n") { nl.clone() } else { "" }
+    let after = if at < text.len() && !added.ends_with("\n") { nl } else { "" }
+    "${text[0..at]}$before$added$after${text[at..text.len()]}"
+}

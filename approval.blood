@@ -1,0 +1,12 @@
+/// What a program says to an action that Claude asks for.
+namespace kvasir
+
+/// The answer of the `approve` function of `Shell.run` and `Editor.run`. Nothing is done before it says `Yes`.
+@derive(Eq, Show)
+pub enum Approval {
+    Yes
+    /// Claude reads why, and can try another way. It can be empty.
+    No { why: str }
+}
+
+priv fn not_allowed(why: str) -> Output { Output.error("This was not allowed, and nothing was done.${if why.is_empty() { "" } else { " $why" }}") }

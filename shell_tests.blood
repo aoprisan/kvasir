@@ -1,0 +1,155 @@
+namespace kvasir
+
+/// What Claude reads after a command, with "!" before an error.
+priv fn ran(mut shell: Shell, command: str) -> str needs { std.sys.Clock, std.sys.Process, std.sys.Random } {
+    asked_for(mut shell, "{\"command\":${std.json.encode(command)}}")
+}
+
+priv fn asked_for(mut shell: Shell, input: str) -> str needs { std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let output = shell.run(Call { id: "t", name: "bash", input: input.clone() }) { _ => .Yes }
+    "${if output.is_error { "!" } else { "" }}${output.content}"
+}
+
+priv fn test_shell() -> Shell { Shell { dir: "/", env: ["PATH=/usr/bin:/bin", "A=1"], child: .None } }
+
+test "a shell keeps its state from one command to the next" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let shell = test_shell()
+        defer Shell.close(move shell)
+        let steps: Vec<(str, str)> = [
+            ("pwd", "/\n"),
+            ("cd /usr && B=2", "(no output)"),
+            ("echo $$A $$B; pwd", "1 2\n/usr\n"),
+            ("printf 'no line break'", "no line break"),
+            ("echo out; echo err >&2", "out\nerr\n"),
+            ("echo 'it'\\''s' \"q\" `echo b`", "it's q b\n"),
+            ("cat <<X\none\ntwo\nX", "one\ntwo\n"),
+            ("# only a remark", "(no output)"),
+            // A command that reads its input would otherwise eat the rest of the script.
+            ("cat; echo after", "after\n"),
+            ("read x; echo \"[$$x]\"", "[]\n"),
+            ("false", "!(exit code 1)"),
+            ("echo half; (exit 7)", "!half\n(exit code 7)"),
+            ("printf '\\303'; true", "\u{fffd}"),
+            ("sleep 30 & echo started", "started\n"),
+            ("echo \"$$B\"; exit 3", "!2\n(exit code 3, and the shell ended. The next command gets a new one.)"),
+            ("echo \"[$$B]\"; pwd", "[]\n/\n"),
+            ("kill -9 $$$$", "!(signal 9, and the shell ended. The next command gets a new one.)"),
+            ("sleep 30 & exit 0", "!(exit code 0, and the shell ended. The next command gets a new one.)"),
+            ("C=3", "(no output)"),
+        ]
+        for (command, says) in steps { assert ran(mut shell, command) == says }
+        for broken in ["echo 'never closed", "if true; then", "echo )", "nosuchcommand"] {
+            let answer = ran(mut shell, broken)
+            assert answer.starts_with("!") && answer.contains("(exit code ")
+        }
+        assert ran(mut shell, "echo $$C") == "3\n"
+        assert asked_for(mut shell, r#"{"restart":true}"#) == "The shell was restarted."
+        assert ran(mut shell, "echo \"[$$C]\"") == "[]\n"
+    }
+}
+
+test "nothing runs without a yes" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let shell = test_shell()
+        defer Shell.close(move shell)
+        let seen: Vec<str> = []
+        let call = Call { id: "t", name: "bash", input: r#"{"command":"D=4"}"# }
+        let output = shell.run(call) { command =>
+            seen.push(command.clone())
+            .No { why: "Ask first." }
+        }
+        assert output == Output.error("This was not allowed, and nothing was done. Ask first.")
+        assert seen == ["D=4"]
+        assert shell.child is .None
+        assert ran(mut shell, "echo \"[$$D]\"") == "[]\n"
+        // These don't even get to the question.
+        for input in ["", "[]", "{}", r#"{"command":5}"#, r#"{"command":" \n"}"#, r#"{"command":"echo a\u0000b"}"#, r#"{"restart":false}"#] {
+            let asked = false
+            let answer = shell.run(Call { id: "t", name: "bash", input: input.clone() }) { _ =>
+                asked = true
+                .Yes
+            }
+            assert answer.is_error && !asked
+        }
+        assert shell.run(Call { id: "t", name: "weather", input: r#"{"command":"true"}"# }, { _ => .Yes }).is_error
+    }
+}
+
+test "a command that takes too long is stopped, with what it started" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let shell = test_shell()
+        defer Shell.close(move shell)
+        shell.timeout = std.time.seconds(1)
+        let answer = ran(mut shell, "E=5; echo begun; sleep 987.25 | cat")
+        assert answer == "!begun\nError: command did not finish within 1 seconds. It was stopped, and the next command gets a new shell."
+        assert ran(mut shell, "echo \"[$$E]\"; ps ax | grep -c '[9]87.25'") == "![]\n0\n(exit code 1)"
+        // It can also close its output for good, or never stop writing.
+        assert ran(mut shell, "exec >/dev/null 2>&1").contains("the shell ended")
+        assert ran(mut shell, "yes").contains("did not finish")
+    }
+}
+
+test "of a long output, the middle is left out" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let shell = test_shell()
+        defer Shell.close(move shell)
+        shell.max_output_bytes = 100
+        for count in [99i64, 100, 101, 180, 300, 100_000, 3_000_000] {
+            let answer = ran(mut shell, "printf a; head -c ${count - 2} /dev/zero | tr '\\0' x; printf z")
+            assert answer.starts_with("a") && answer.ends_with("z")
+            if count <= 100 { assert answer.len() == count.to_u64() } else {
+                assert answer.contains("(${count - 100} bytes left out here)")
+                assert answer.len() < 150
+            }
+        }
+        shell.max_output_bytes = 0
+        assert ran(mut shell, "head -c 70000 /dev/zero | tr '\\0' x") == "\n(70000 bytes left out here)\n"
+    }
+}
+
+test "no output can pretend that a command is finished" {
+    let mark = "kvasir-00ff"
+    let cases: Vec<(str, Option<str>, str)> = [
+        ("a\n$mark 0\n", .Some("0"), "a"),
+        ("a\nkvasir-0000 0\n", .None, "a\nkvasir-0000 0\n"),
+        ("a\n$mark 1", .None, "a\n$mark 1"),
+        ("a $mark 0\n", .None, "a $mark 0\n"),
+        ("a\n$mark 2\nfrom the background", .Some("2"), "a"),
+    ]
+    for (text, code, rest) in cases {
+        let out = Kept { max: 100, last: std.bytes.Bytes.from_vec(std.bytes.of_str(text)) }
+        assert take_code(mut out, mark) == code
+        assert kept_text(mut out) == rest
+    }
+}
+
+test "a mark that arrives in two parts is still found" {
+    let mark = "kvasir-0123456789abcdef0123456789abcdef"
+    let whole = "\n$mark 137\n"
+    for max in [0u64, 1, 2, 50] {
+        for cut in 0..whole.len() {
+            let out = Kept { max }
+            for _ in 0..300 { out.last.push_byte(120) }
+            out.last.push_str(whole[0..cut])
+            assert take_code(mut out, mark) is .None
+            shorten(mut out)
+            out.last.push_str(whole[cut..whole.len()])
+            assert take_code(mut out, mark) == .Some("137")
+        }
+    }
+}
+
+test "commands don't get the key" {
+    provide { std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-secret")
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let shell = Shell.new("/")
+        defer Shell.close(move shell)
+        assert shell.env == ["PATH=/usr/bin:/bin"]
+        assert !ran(mut shell, "env").contains("ANTHROPIC")
+        let _ = asked_for(mut shell, r#"{"restart":true}"#)
+        shell.dir = "/no/such/directory"
+        assert ran(mut shell, "true") == "!Error: the command didn't run, bash can't be started here"
+    }
+}

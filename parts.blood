@@ -56,8 +56,8 @@ pub enum ToolChoice {
     Tool { name: str }
 }
 
-/// A tool that Anthropic defines. All but `Memory` run there: their calls and results are blocks of the answer,
-/// and need no handler.
+/// A tool that Anthropic defines. Its calls and results are blocks of the answer, and need no
+/// handler, except for the three that run here: `Memory`, `Bash` and `TextEditor`.
 @derive(Eq, Show)
 pub enum ServerTool {
     WebSearch { limits: WebLimits }
@@ -69,6 +69,10 @@ pub enum ServerTool {
     ToolSearch { by: SearchBy }
     /// Files that Claude keeps between conversations. It runs here: give its calls to `Memory.run`.
     Memory
+    /// Commands for a shell on this machine. Give its calls to `Shell.run`.
+    Bash
+    /// Files on this machine. Use `Editor.tool`, and give its calls to `Editor.run`.
+    TextEditor { max_characters: Option<u64> }
     /// Another tool or another version, as JSON.
     Raw { json: str }
 }
@@ -170,6 +174,11 @@ priv fn server_tool_json(tool: ServerTool) -> str {
         },
         .CodeExecution => r#"{"type":"code_execution_20260521","name":"code_execution"}"#,
         .Memory => r#"{"type":"memory_20250818","name":"memory"}"#,
+        .Bash => r#"{"type":"bash_20250124","name":"bash"}"#,
+        .TextEditor { max_characters } => {
+            let limit = match max_characters { .Some(n) => ",\"max_characters\":$n", .None => "" }
+            "{\"type\":\"text_editor_20250728\",\"name\":\"str_replace_based_edit_tool\"$limit}"
+        },
         .ToolSearch { by } => match by {
             .Words => r#"{"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"}"#,
             .Regex => r#"{"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex"}"#,
