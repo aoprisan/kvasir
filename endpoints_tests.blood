@@ -16,7 +16,7 @@ priv fn sent() -> Vec<str> needs { http.ClientStubCtrl } {
 }
 
 test "counting tokens sends only what that endpoint takes" {
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([ok(r#"{"input_tokens":14}"#)]) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([ok(r#"{"input_tokens":14}"#)]) } {
         let request = Request.new("m", 9)
         request.user("Hi")
         request.system = "s"
@@ -39,7 +39,7 @@ test "models, page by page" {
         ok(MODEL),
         ok(r#"{"id":"m","capabilities":null}"#),
     ]
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script(move steps) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script(move steps) } {
         let claude = Claude.new("k")
         let at = Paging { limit: .Some(1) }
         let first = claude.list_models(at)?
@@ -63,7 +63,7 @@ test "models, page by page" {
 
 test "a batch from beginning to end" {
     let steps: Vec<Step> = [ok(BATCH), ok(BATCH), ok("{\"data\":[$BATCH],\"has_more\":false}"), ok(BATCH), ok("{}")]
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script(move steps) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script(move steps) } {
         let claude = Claude.new("k")
         let request = greeting()
         request.task_budget = .Some(20_000)
@@ -107,15 +107,15 @@ test "the results of a batch come one by one, wherever the bytes are cut" {
     let bytes = std.bytes.of_str(text)
     let whole: Vec<str> = []
     let once = Lines {}
-    for line in take_lines(mut once, bytes) { whole.push(line.clone()) }
+    for line in take_lines(mut once, bytes)? { whole.push(line.clone()) }
     assert whole.len() == 4
     for cut in 0..bytes.len() + 1 {
         let lines = Lines {}
-        let got = take_lines(mut lines, bytes[0..cut])
-        for line in take_lines(mut lines, bytes[cut..bytes.len()]) { got.push(line.clone()) }
+        let got = take_lines(mut lines, bytes[0..cut])?
+        for line in take_lines(mut lines, bytes[cut..bytes.len()])? { got.push(line.clone()) }
         assert got == whole
     }
-    provide { http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(7)), std.sys.Clock.Test, Script([ok(text)]) } {
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(7)), std.sys.Clock.Test, Dice0, Script([ok(text)]) } {
         let got: Vec<BatchResult> = []
         Claude.new("k").batch_results("msgbatch_1") { result => got.push(result.clone()) }?
         assert sent() == ["Method.Get /v1/messages/batches/msgbatch_1/results"]
@@ -127,7 +127,7 @@ test "the results of a batch come one by one, wherever the bytes are cut" {
         assert got[4].outcome is .Other { kind } && kind == "new"
         assert http.ClientStubCtrl.open_body_count() == 0
     }
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([ok(text[0..100])]) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([ok(text[0..100])]) } {
         let result = try Claude.new("k").batch_results("b") { _ => () }
         assert result is .Err(.Garbled { .. })
         assert http.ClientStubCtrl.open_body_count() == 0
@@ -136,7 +136,7 @@ test "the results of a batch come one by one, wherever the bytes are cut" {
 
 test "a file is sent as a form, and its id used from then on" {
     let steps: Vec<Step> = [ok(FILE), ok("{\"data\":[$FILE],\"next_page\":\"page_2\"}"), ok(FILE), ok("\u{0}bytes"), ok(r#"{"id":"file_1","type":"file_deleted"}"#)]
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script(move steps) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script(move steps) } {
         let claude = Claude.new("k")
         let file = claude.upload_file(Upload { filename: "a\"\r\n.pdf", media_type: "application/pdf", bytes: std.bytes.of_str("x kvasir-0 y"), expires_in_seconds: .Some(3600) })?
         assert file.id == "file_1"
@@ -149,35 +149,37 @@ test "a file is sent as a form, and its id used from then on" {
             "Method.Post /v1/files", "Method.Get /v1/files?limit=5&page=page_1", "Method.Get /v1/files/file_1",
             "Method.Get /v1/files/file_1/content", "Method.Delete /v1/files/file_1",
         ]
+        let line = boundary_for(std.bytes.of_str("x kvasir-0 y"))
+        assert line.len() == 71
         let all = http.ClientStubCtrl.requests()
-        assert all[0].headers.get("content-type") == .Some("multipart/form-data; boundary=kvasir-1")
+        assert all[0].headers.get("content-type") == .Some("multipart/form-data; boundary=$line")
         let .Bytes { data } = all[0].body else { return assert false }
-        assert std.text.from_utf8_lossy(data) == "--kvasir-1\r\nContent-Disposition: form-data; name=\"expires_in_seconds\"\r\n\r\n3600\r\n--kvasir-1\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a%22%0D%0A.pdf\"\r\nContent-Type: application/pdf\r\n\r\nx kvasir-0 y\r\n--kvasir-1--\r\n"
+        assert std.text.from_utf8_lossy(data) == "--$line\r\nContent-Disposition: form-data; name=\"expires_in_seconds\"\r\n\r\n3600\r\n--$line\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a%22%0D%0A.pdf\"\r\nContent-Type: application/pdf\r\n\r\nx kvasir-0 y\r\n--$line--\r\n"
     }
 }
 
 test "what may exist already is not made twice" {
     let entries: Vec<Entry> = [Entry { id: "a", request: greeting() }]
     for first in [broken(.Transport { detail: "reset" }), status(500, []), status(504, [])] {
-        provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([first.clone(), ok(BATCH)]) } {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([first.clone(), ok(BATCH)]) } {
             let result = try Claude.new("k").create_batch(entries)
             assert result is .Err(_)
             assert http.ClientStubCtrl.request_count() == 1
         }
     }
     // The API was too busy to take it, so there is nothing yet.
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([status(529, []), ok(BATCH)]) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([status(529, []), ok(BATCH)]) } {
         assert Claude.new("k").create_batch(entries)?.id == "msgbatch_1"
         assert http.ClientStubCtrl.request_count() == 2
     }
     // Asking for something can always go again.
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([broken(.Transport { detail: "reset" }), ok(BATCH)]) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([broken(.Transport { detail: "reset" }), ok(BATCH)]) } {
         assert Claude.new("k").batch("b")?.id == "msgbatch_1"
     }
 }
 
 test "an id can't leave its place in the address, and an answer that doesn't fit is garbled" {
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([ok("[]"), ok(FILE)]) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([ok("[]"), ok(FILE)]) } {
         let claude = Claude.new("k")
         for id in ["", " ", "..", "."] {
             let result = try claude.file(id)
@@ -189,4 +191,33 @@ test "an id can't leave its place in the address, and an answer that doesn't fit
         let _ = claude.file("../v1/x?y")?
         assert sent()[1] == "Method.Get /v1/files/..%2Fv1%2Fx%3Fy"
     }
+}
+
+test "a delete whose answer got lost is not a failure" {
+    let cases: Vec<(Vec<Step>, bool)> = [([broken(.Transport { detail: "reset" }), status(404, [])], true), ([status(404, [])], false)]
+    for (steps, works) in cases {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script(steps.clone()) } {
+            assert (try Claude.new("k").delete_file("f")).is_ok() == works
+        }
+    }
+}
+
+test "a list that goes on has to say where" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([ok("{\"data\":[$MODEL],\"has_more\":true,\"last_id\":null}")]) } {
+        assert (try Claude.new("k").list_models(Paging {})) is .Err(.Garbled { .. })
+    }
+}
+
+test "a line of results has a limit" {
+    let lines = Lines { most: 4 }
+    assert take_lines(mut lines, std.bytes.of_str("12345\n1234"))? == ["12345"]
+    assert (try take_lines(mut lines, std.bytes.of_str("5"))) is .Err(.Garbled { .. })
+}
+
+test "only what counting knows is sent for it" {
+    let request = greeting()
+    request.extra.push(("metadata", "{}"))
+    request.extra.push(("service_tier", "\"auto\""))
+    request.extra.push(("speed", "\"fast\""))
+    assert count_json(request) == r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]}],"speed":"fast"}"#
 }

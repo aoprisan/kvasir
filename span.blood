@@ -21,3 +21,9 @@ priv fn right_now() -> std.time.Instant needs { std.sys.Clock } { std.time.Insta
 priv fn later(from: std.time.Instant, d: std.time.Duration) -> std.time.Instant {
     std.time.Instant { ns: std.u64.saturating_add(from.ns, std.num.max(d, NO_TIME).ns.to_u64()) }
 }
+
+/// Takes off up to a quarter: `dice` of 1024 parts.
+priv fn spread(d: std.time.Duration, dice: u8) -> std.time.Duration {
+    let off = d.ns / 1_024 * dice.to_i64() + d.ns % 1_024 * dice.to_i64() / 1_024
+    std.time.Duration { ns: d.ns - off }
+}

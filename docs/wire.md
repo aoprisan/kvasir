@@ -58,7 +58,7 @@ From `agents-and-tools/tool-use/` (`handle-tool-calls`, `parallel-tool-use`, `de
 |---|---|
 | Retried | lost connections, timeouts, 408, 409, 429, every 5xx (529 is "overloaded") |
 | `x-should-retry` | `true` or `false` wins over the status. [live]: a 401 comes with `false` |
-| Wait | `retry-after` in seconds, maybe with a fraction; else 0.5 s, 1 s, 2 s, up to 8 s |
+| Wait | `retry-after-ms`, else `retry-after` in seconds, maybe with a fraction, or as a date; else 0.5 s, 1 s, 2 s, up to 8 s, each less up to a quarter at random. From `_base_client.py` of the official Python SDK, read on 2026-12-26 |
 | Limit (ours) | above 60 s the call gives up instead of waiting (ADR 0002) |
 | Streams | only opening one is retried, never after it is open |
 

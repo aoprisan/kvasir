@@ -17,13 +17,13 @@ request.user("And for a smaller one?")
 
 [`examples/chat.blood`](examples/chat.blood) is a whole program, with a tool. [`examples/story.blood`](examples/story.blood) prints the answer while it is written.
 
-- An answer goes back exactly as it came, so signed thinking and blocks newer than this package survive the round trip.
-- Images, documents, citations, caching, thinking, web search and code execution have types, and beta headers are added when they are needed. Anything else can still be sent: `request.extra.push(("metadata", r#"{"user_id":"u1"}"#))`.
-- Errors that can pass are retried: twice, after 0.5 s and 1 s, or when the server says. `claude.retry` changes that.
+- An answer goes back exactly as it came (or not at all, if the API says to discard it), so signed thinking and blocks newer than this package survive the round trip.
+- Images, documents, citations, caching, thinking, web search and code execution have types, and beta headers are added when they are needed. Anything else can still be sent: `request.extra.push(("metadata", r#"{"user_id":"u1"}"#))`. What this package has no field for in an answer is in `raw` and `usage_raw`.
+- Errors that can pass are retried: twice, after about 0.5 s and 1 s, or when the server says. `claude.retry` changes that. An answer that took longer than `claude.timeout` isn't asked for again, since you would pay again: use `stream` for long ones.
 - `claude.create_by(request, kvasir.Deadline.within(std.time.seconds(30)))` is over in 30 seconds, with all its tries and waits.
 - `claude.stream(request) { event => .. }` shows the text while it is written, and then returns the same message as `create`. Provide `http.Client.Live` for it: `http.ClientFetch` waits for the whole answer.
-- `claude.run_tools(mut request) { call => .. }` runs the tools Claude calls until the answer is finished (below).
-- Your code only `needs { http.Client, std.sys.Clock }`, so `http.Client.Stub` and `std.sys.Clock.Test` test it without a key, a network or real waiting.
+- `claude.run_tools(mut request) { call => .. }` runs the tools Claude calls until the answer is finished (below). `claude.stream_tools` does the same and shows the text while it is written.
+- Your code only `needs { http.Client, std.sys.Clock, std.sys.Random }`, so `http.Client.Stub`, `std.sys.Clock.Test` and `std.sys.Random.Fixed` test it without a key, a network or real waiting.
 
 Tools are an enum. The doc comments and field types become what Claude reads:
 
@@ -40,7 +40,7 @@ let run = claude.run_tools(mut request) { call =>
 }?
 ```
 
-Input that doesn't fit goes back to Claude as an error, and your function isn't called. After an error or `max_requests`, call `run_tools` again with the same request: it carries on, and no call that has a result runs twice.
+Input that doesn't fit goes back to Claude as an error, and your function isn't called. A call that was cut off never runs. After an error or `max_requests`, call `run_tools` again with the same request: it carries on, and no call that has a result runs twice.
 
 Answers can be a type of your own, too:
 

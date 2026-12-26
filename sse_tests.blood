@@ -1,0 +1,35 @@
+namespace kvasir
+
+priv fn datas(mut sse: Sse, bytes: Vec<u8>, mut out: Vec<str>) fails { Error } {
+    let at: u64 = 0
+    while next_data(mut sse, bytes, mut at)? is .Some(data) { out.push(data) }
+}
+
+test "events are found, wherever the bytes are cut and however lines end" {
+    let text = "\u{FEFF}data: one\n\n: comment\r\nevent: x\r\ndata:two\r\ndata:  ă\r\n\r\n\r\ndata\rdatabase: no\rid: 7\r\rdata: {}\n\ndata: cut"
+    let bytes = std.bytes.of_str(text)
+    for cut in 0..bytes.len() + 1 {
+        let (sse, out): (Sse, Vec<str>) = (Sse {}, [])
+        datas(mut sse, bytes[0..cut].to_vec(), mut out)?
+        datas(mut sse, bytes[cut..bytes.len()].to_vec(), mut out)?
+        assert out == ["one", "two\n ă", "", "{}"]
+    }
+}
+
+test "an event has a limit, and is text" {
+    let out: Vec<str> = []
+    let small = Sse { most: 20 }
+    datas(mut small, std.bytes.of_str("data: 1234567890\n\ndata: 1234567890\n\n"), mut out)?
+    assert out.len() == 2
+    assert (try datas(mut small, std.bytes.of_str("data: 123456789012345"), mut out)) is .Err(.Garbled { .. })
+    let odd = Sse {}
+    assert (try datas(mut odd, [0x64, 0x61, 0x74, 0x61, 0x3A, 0xFF, 0x0A, 0x0A], mut out)) is .Err(.Garbled { .. })
+}
+
+test "a block of several megabytes arrives whole" {
+    // As a fetched PDF does.
+    let pdf = "JVBERi0x".repeat(500_000)
+    let block = "{\"type\":\"web_fetch_tool_result\",\"data\":\"$pdf\"}"
+    let (message, _) = read([sse([START, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":$block}", r#"{"type":"content_block_stop","index":0}"#, STOP])])?
+    assert message.content[0].raw == block
+}

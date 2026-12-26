@@ -26,7 +26,9 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - `retry.blood`: `Retry` and `Deadline`. `Retry.wait` decides whether and how long to wait, and is pure.
 - `span.blood`: arithmetic with `std.time.Duration`, and the only raw nanoseconds.
 - `stream.blood`: `Event` and `Reader`, which turns bytes into events and a `Message`. Pure.
-- `tools.blood`: `run_tools`, `Call`, `Output` and `Run`. The steps on `Request` are pure.
+- `sse.blood`: splits bytes into events. Pure.
+- `damage_tests.blood`: thousands of damaged answers and streams. An error is fine, a trap is not.
+- `tools.blood`: `run_tools`, `stream_tools`, `Call`, `Output` and `Run`. The steps on `Request` are pure.
 - `schema.blood`: the derives `Tools` and `Schema`, which write JSON Schema. `std.Json` reads the values.
 - `tools/refusals.sh`: tools that must not compile, and the message for each. A new refusal gets a case there.
 - `parts.blood`: the kinds of content and settings of a request, and their JSON. Names with dates in them are here.
@@ -43,6 +45,7 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - Every field of the API can be reached through `extra` and `Part.Raw` before it has a type.
 - Work from the official documentation at platform.claude.com, and look up each endpoint, beta header and model name before you use it: your memory of them is out of date. Use `rust-claude-sdk` for the behaviour we want and its `tests/client.rs` as a list of cases. Don't copy code from another project.
 - A refusal is an answer with status 200, not an error. Examples check for it.
+- A tool call that may be cut off never runs. `Request.reply` sees to it (ADR 0009).
 - Tool input comes from a model. Bad input becomes an error result for the model, never a trap.
 - Never put the key, a request or an answer in an error or a log.
 - Blood's own TLS and cryptography are unaudited. The README must keep saying so.
@@ -70,7 +73,8 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - `std.meta.recursive` doesn't see a type inside itself through a `Vec` or another type. `contains_itself` in `schema.blood` does.
 - `try` makes a `Result` of one error type only. With two it gives an `Option`: `let x: Option<T> = try f()`.
 - `http.ClientFetch` buffers the whole body in `open`; `http.Client.Live` and `http.Client.Reactor` stream.
-- `http.SseParser` refuses a line over 1 MiB, so a single event can't be larger.
+- `http.SseParser` refuses a line over 1 MiB, so `sse.blood` does its work.
+- Two closures in one call can't change the same variable ("call_aliases").
 - Two `blood build` at once in one workspace can fail with "source was superseded by a newer owner".
 - `==` on an enum field of a list element was refused once ("borrowed register defined by a non-borrowing op"); `is` works. It did not happen again in a small example.
 - A `std.json.Cursor` can't be replaced by its own child in a loop ("LenderKilled"): walk down by recursion.

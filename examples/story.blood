@@ -24,7 +24,7 @@ pub fn main() -> u8 {
     }
 }
 
-fn tell(text: str) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { kvasir.Error, std.sys.IoError } {
+fn tell(text: str) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { kvasir.Error, std.sys.IoError } {
     let request = kvasir.Request.new(std.sys.Env.var("KVASIR_MODEL") ?? "claude-haiku-5-5", 1024)
     request.user(text)
     let message = kvasir.Claude.from_env()?.stream(request) { event =>

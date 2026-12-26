@@ -11,37 +11,37 @@ priv fn failed(status: u16, wait: Option<std.time.Duration>) -> Error {
 test "waits double from half a second and stop growing at the cap" {
     let retry = Retry { max: 100 }
     for (retries, wait) in [(0u32, 500u64), (1, 1_000), (2, 2_000), (3, 4_000), (4, 8_000), (5, 8_000), (99, 8_000)] {
-        assert retry.wait(failed(529, .None), retries, .None) == .Some(ms(wait))
+        assert retry.wait(failed(529, .None), retries, .None, 0) == .Some(ms(wait))
     }
-    assert Retry { first: ms(9_000) }.wait(.TimedOut, 0, .None) == .Some(ms(8_000))
-    assert Retry { max: 100, first: ms(0) }.wait(.TimedOut, 50, .None) == .Some(ms(0))
-    assert Retry { max: 100, cap: ms(std.u64.MAX) }.wait(.TimedOut, 99, .None) == .Some(ms(std.u64.MAX))
+    assert Retry { first: ms(9_000) }.wait(.TimedOut, 0, .None, 0) == .Some(ms(8_000))
+    assert Retry { max: 100, first: ms(0) }.wait(.TimedOut, 50, .None, 0) == .Some(ms(0))
+    assert Retry { max: 100, cap: ms(std.u64.MAX) }.wait(.TimedOut, 99, .None, 0) == .Some(ms(std.u64.MAX))
 }
 
 test "the server's own wait goes before ours, also above the cap" {
     for wait in [0u64, 1_500, 60_000] {
-        assert Retry {}.wait(failed(429, .Some(ms(wait))), 1, .None) == .Some(ms(wait))
+        assert Retry {}.wait(failed(429, .Some(ms(wait))), 1, .None, 0) == .Some(ms(wait))
     }
 }
 
 test "it gives up if the server asks for more than a minute" {
-    assert Retry {}.wait(failed(429, .Some(ms(60_001))), 0, .None) == .None
-    assert Retry { asked_cap: ms(90_000) }.wait(failed(429, .Some(ms(60_001))), 0, .None) == .Some(ms(60_001))
+    assert Retry {}.wait(failed(429, .Some(ms(60_001))), 0, .None, 0) == .None
+    assert Retry { asked_cap: ms(90_000) }.wait(failed(429, .Some(ms(60_001))), 0, .None, 0) == .Some(ms(60_001))
 }
 
 test "it gives up after `max` retries, and at once on an error that can't pass" {
-    assert Retry {}.wait(.TimedOut, 1, .None) == .Some(ms(1_000))
-    assert Retry {}.wait(.TimedOut, 2, .None) == .None
-    assert Retry { max: 0 }.wait(.TimedOut, 0, .None) == .None
-    assert Retry {}.wait(failed(400, .Some(ms(1))), 0, .None) == .None
-    assert Retry {}.wait(.Garbled { why: "" }, 0, .None) == .None
-    assert Retry {}.wait(.Cancelled, 0, .None) == .None
+    assert Retry {}.wait(.TimedOut, 1, .None, 0) == .Some(ms(1_000))
+    assert Retry {}.wait(.TimedOut, 2, .None, 0) == .None
+    assert Retry { max: 0 }.wait(.TimedOut, 0, .None, 0) == .None
+    assert Retry {}.wait(failed(400, .Some(ms(1))), 0, .None, 0) == .None
+    assert Retry {}.wait(.Garbled { why: "" }, 0, .None, 0) == .None
+    assert Retry {}.wait(.Cancelled, 0, .None, 0) == .None
 }
 
 test "it gives up if the wait would use up the time left" {
-    assert Retry {}.wait(.TimedOut, 0, .Some(ms(501))) == .Some(ms(500))
-    assert Retry {}.wait(.TimedOut, 0, .Some(ms(500))) == .None
-    assert Retry {}.wait(failed(429, .Some(ms(0))), 0, .Some(ms(0))) == .None
+    assert Retry {}.wait(.TimedOut, 0, .Some(ms(501)), 0) == .Some(ms(500))
+    assert Retry {}.wait(.TimedOut, 0, .Some(ms(500)), 0) == .None
+    assert Retry {}.wait(failed(429, .Some(ms(0))), 0, .Some(ms(0)), 0) == .None
 }
 
 test "the time left is exact, and stays at 0 once it is over" {
@@ -60,6 +60,11 @@ test "the time left is exact, and stays at 0 once it is over" {
 
 // Whole calls. `Script` answers with one reply after the other and the clock is simulated, so nothing
 // waits for real.
+
+/// The longest waits, so that the tests can count.
+priv layer Dice0: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { Vec.filled(n, 0u8) }
+}
 
 priv const DONE: str = r#"{"id":"msg_1","model":"m","content":[],"stop_reason":"end_turn","usage":{}}"#
 
@@ -100,7 +105,7 @@ priv layer Script(move steps: Vec<Step>): http.Client needs { http.Client, http.
 priv struct Played { result: Result<Message, Error>, sent: u64, ms: u64, timeout_ms: u64 }
 
 priv fn play(move steps: Vec<Step>, within: Option<u64>) -> Played {
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script(move steps) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script(move steps) } {
         let request = Request.new("m", 1)
         request.user("Hi")
         let claude = Claude.new("test-key")
@@ -205,5 +210,39 @@ test "a timeout reaches `http` rounded up, and never as its 0 for no limit" {
 
 test "negative waits count as none" {
     let retry = Retry { max: 100, first: std.time.seconds(-1), cap: std.time.seconds(-1) }
-    assert retry.wait(.TimedOut, 50, .None) == .Some(ms(0))
+    assert retry.wait(.TimedOut, 50, .None, 0) == .Some(ms(0))
+}
+
+test "chance takes off at most a quarter, and only from our own waits" {
+    assert Retry {}.wait(.TimedOut, 0, .None, 128) == .Some(std.time.nanos(437_500_000))
+    assert Retry {}.wait(.TimedOut, 0, .None, 255) == .Some(std.time.nanos(375_488_282))
+    assert Retry {}.wait(failed(429, .Some(ms(2_000))), 0, .None, 255) == .Some(ms(2_000))
+}
+
+test "the server's wait can come in milliseconds or as a date" {
+    let day = "Wed, 21 Oct 2026 07:28:00 GMT"
+    let cases: Vec<(Vec<(str, str)>, u64)> = [
+        ([("retry-after-ms", "50"), ("retry-after", "2")], 50),
+        ([("retry-after-ms", "soon"), ("retry-after", "2")], 2_000),
+        ([("retry-after", "Wed, 21 Oct 2026 07:28:03 GMT"), ("date", day.clone())], 3_000),
+        ([("retry-after", "Wed, 21 Oct 2026 07:27:00 GMT"), ("date", day)], 0),
+    ]
+    for (headers, wait) in cases { assert play([status(429, headers), status(200, [])], .None).ms == wait }
+}
+
+test "an answer that takes too long is not paid for again, but a lost connection is tried again" {
+    let slow = Step { takes_ms: 660_000, ..status(200, []) }
+    let outcome = play([slow.clone(), slow], .None)
+    assert outcome.result == .Err(.TimedOut)
+    assert outcome.sent == 1
+    assert play([broken(.Timeout { phase: .Connect }), status(200, [])], .None).sent == 2
+}
+
+test "an error page that is too large keeps its status, and no address is shown" {
+    let page = http.ClientError.Response {
+        method: .Post, url: "", status: 529, headers: http.ClientHeaders.new(), body: [], kind: .BodyTooLarge { seen: 2, max: 1 },
+    }
+    assert http_error(page).is_temporary()
+    let error = http_error(http.ClientError.Request { method: .Get, url: "", kind: .InvalidUrl { detail: "https://me:secret@x" } })
+    assert error is .Setup { why } && !why.contains("secret")
 }

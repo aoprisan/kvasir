@@ -78,7 +78,7 @@ priv fn result(id: str, content: str, is_error: bool) -> Part {
 
 test "the loop runs every call, sends the results together and resumes a paused turn" {
     let search = r#"{"type":"server_tool_use","id":"s","name":"web_search","input":{}}"#
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([answer("tool_use", TWO_CALLS), answer("pause_turn", search), answer("end_turn", TEXT)]) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([answer("tool_use", TWO_CALLS), answer("pause_turn", search), answer("end_turn", TEXT)]) } {
         let request = greeting()
         let seen: Vec<Call> = []
         let run = Claude.new("k").run_tools(mut request) { call =>
@@ -102,8 +102,8 @@ test "the loop runs every call, sends the results together and resumes a paused 
 }
 
 test "calls run only if the answer stopped for them, and are answered in any case" {
-    for stop in ["max_tokens", "refusal", "end_turn", "schema_enforcement_failed"] {
-        provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([answer(stop, TWO_CALLS)]) } {
+    for (stop, is_kept) in [("max_tokens", true), ("end_turn", true), ("pause", true), ("refusal", false), ("schema_enforcement_failed", false)] {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([answer(stop, TWO_CALLS)]) } {
             let request = greeting()
             let ran = false
             let run = Claude.new("k").run_tools(mut request) { _ =>
@@ -113,6 +113,11 @@ test "calls run only if the answer stopped for them, and are answered in any cas
             assert !ran
             assert run.is_finished()
             assert request.calls().is_empty()
+            if !is_kept {
+                // The API says to discard it.
+                assert request == greeting()
+                continue
+            }
             let .User { parts } = request.turns[2] else { return assert false }
             assert parts.len() == 2
             for part in parts { assert part is .ToolResult { is_error: true, .. } }
@@ -121,7 +126,7 @@ test "calls run only if the answer stopped for them, and are answered in any cas
 }
 
 test "`max_requests` stops before the tools run, and the next run carries on" {
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([answer("tool_use", TWO_CALLS), answer("end_turn", TEXT)]) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([answer("tool_use", TWO_CALLS), answer("end_turn", TEXT)]) } {
         let request = greeting()
         let ran: Vec<str> = []
         let first = Claude.new("k").run_tools_by(mut request, Limits { max_requests: 1 }) { call =>
@@ -142,7 +147,7 @@ test "`max_requests` stops before the tools run, and the next run carries on" {
 }
 
 test "after a handler fails, no call runs twice, also with a new question in between" {
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([answer("tool_use", TWO_CALLS), answer("end_turn", TEXT)]) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([answer("tool_use", TWO_CALLS), answer("end_turn", TEXT)]) } {
         let request = greeting()
         let failed: Option<Run> = try Claude.new("k").run_tools(mut request) { call =>
             if call.id == "t2" { fail Stop.Enough }
@@ -173,7 +178,7 @@ test "after a handler fails, no call runs twice, also with a new question in bet
 }
 
 test "an error in the middle leaves a request that can go again, and the deadline is for the whole loop" {
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([answer("tool_use", TWO_CALLS), answer("end_turn", TEXT)]) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([answer("tool_use", TWO_CALLS), answer("end_turn", TEXT)]) } {
         let request = greeting()
         let limits = Limits { deadline: Deadline.within(ms(1_000)) }
         let result = try Claude.new("k").run_tools_by(mut request, limits) { _ =>
@@ -199,4 +204,91 @@ test "a result can be more than text, and counts as a result" {
     request.run_calls { _ => Output.parts([.Image { source: .File { id: "f" } }]) }
     assert request.turns[2] == Turn.User { parts: [.ToolResultParts { id: "t1", parts: [.Image { source: .File { id: "f" } }], is_error: false }] }
     assert request.calls().is_empty()
+}
+
+test "a loop that streams shows every answer, and runs the calls in between" {
+    let done: Vec<str> = [START, r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#, r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done"}}"#, r#"{"type":"content_block_stop","index":0}"#, STOP]
+    let half: Vec<str> = [START, r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#]
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([stream_of(events()), stream_of(half), stream_of(done)]) } {
+        let request = greeting()
+        let (seen, inputs): (Vec<str>, Vec<str>) = ([], [])
+        let first: Result<Run, Error> = try Claude.new("k").stream_tools(mut request, Limits {}, { event => if event is .Text { text } { seen.push(text.clone()) } }) { call =>
+            inputs.push(call.input.clone())
+            Output.text("ok")
+        }
+        // The second answer broke off: the call before it has its result, and nothing else was kept.
+        assert first.is_err()
+        assert request.turns.len() == 3
+        assert request.calls().is_empty()
+        let run = Claude.new("k").stream_tools(mut request, Limits {}, { event => if event is .Text { text } { seen.push(text.clone()) } }) { _ => Output.text("again") }?
+        assert run.message.text() == "Done"
+        assert std.text.join(seen, "|") == "În 30 |de \"zile\" 🌧|Done"
+        assert inputs == ["{\"cui\": \"RO18547290\"}"]
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a call that was cut off never runs, also in a loop of your own" {
+    // Its input broke off, though the stop reason says otherwise.
+    let events = tool_call(["{\"only\": \"/tm"])
+    let _ = events.pop()?
+    events.push(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{}}"#)
+    events.push(STOP.clone())
+    let (message, _) = read([sse(events)])?
+    assert message.stop_reason == .Some(.ToolUse)
+    let request = greeting()
+    request.reply(message)
+    assert request.calls().is_empty()
+    assert request.turns[2] == Turn.User { parts: [result("t", "not run: the input was cut off", true)] }
+
+    // It was cut off by `max_tokens`, and `run_tools` comes only later.
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([answer("max_tokens", TWO_CALLS), answer("end_turn", TEXT)]) } {
+        let (asked, claude) = (greeting(), Claude.new("k"))
+        asked.reply(claude.create(asked)?)
+        asked.user("Go on")
+        let ran = false
+        let _ = claude.run_tools(mut asked) { _ =>
+            ran = true
+            Output.text("")
+        }?
+        assert !ran
+    }
+}
+
+test "the loop goes on after a broken call, and ends if there is none" {
+    let broken_call = tool_call(["{\"only"])
+    let _ = broken_call.pop()?
+    broken_call.push(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{}}"#)
+    broken_call.push(STOP.clone())
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([stream_of(broken_call), stream_of([START, STOP])]) } {
+        let request = greeting()
+        let run = Claude.new("k").stream_tools(mut request, Limits {}, { _ => () }) { _ => Output.text("") }?
+        assert run.requests == 2 && run.is_finished()
+    }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([answer("tool_use", TEXT)]) } {
+        let request = greeting()
+        assert Claude.new("k").run_tools(mut request) { _ => Output.text("") }?.is_finished()
+    }
+}
+
+test "an answer with nothing in it doesn't become a turn" {
+    let request = greeting()
+    for content in ["", r#"{"type":"text","text":""}"#] {
+        request.reply(read_message("{\"id\":\"m\",\"model\":\"m\",\"content\":[$content],\"stop_reason\":\"end_turn\",\"container\":{\"id\":\"c\"},\"usage\":{}}", .None)?)
+    }
+    assert request.turns == greeting().turns
+    assert request.container == .Some("c")
+}
+
+test "a result in a raw part counts" {
+    let request = greeting()
+    request.turns.push(.Assistant { raw: [r#"{"type":"tool_use","id":"t1","name":"a","input":{}}"#] })
+    request.user_parts([.Raw { json: r#"{"type":"tool_result","tool_use_id":"t1","status":"running","content":"Job 7"}"# }])
+    assert request.calls().is_empty()
+}
+
+test "counts that can't be true don't stop the loop" {
+    let usage = Usage { input_tokens: std.u64.MAX, cache_read_input_tokens: .Some(std.u64.MAX) }
+    add_usage(mut usage, usage.clone())
+    assert usage.input_tokens == std.u64.MAX
 }

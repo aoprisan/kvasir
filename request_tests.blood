@@ -73,7 +73,7 @@ test "a feature in beta brings its header, once" {
     later.turns.push(.Assistant { raw: [r#"{"type":"fallback","from":{"model":"m"}}"#] })
     assert needed_betas(later) == ["server-side-fallback-2026-07-01"]
 
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([answer("end_turn", TEXT)]) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([answer("end_turn", TEXT)]) } {
         let claude = Claude.new("k")
         claude.betas = ["server-side-fallback-2026-07-01", "other"]
         request.fallbacks = .Some(.Default)
@@ -137,7 +137,10 @@ test "a field set twice is not sent" {
     request.effort = .Some(.Low)
     request.extra.push(("output_config", "{}"))
     assert Claude.new("k").verdict(request).contains("`output_config` is set twice")
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+    let streamed = greeting()
+    streamed.extra.push(("stream", "true"))
+    assert Claude.new("k").verdict(streamed).contains("`stream` can't be set")
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0 } {
         let result = try Claude.new("k").create(request)
         assert result is .Err(.Setup { .. })
         assert http.ClientStubCtrl.request_count() == 0
@@ -180,7 +183,7 @@ priv struct Review {
 test "an answer in a type of our own" {
     let json = r#"{"type":"text","text":"Let me see"},{"type":"text","text":"{\"stars\":4}"}"#
     for (stop, content, fits) in [("end_turn", json.clone(), true), ("max_tokens", json.clone(), false), ("refusal", json.clone(), false), ("end_turn", TEXT, false), ("end_turn", "", false)] {
-        provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([answer(stop, content)]) } {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([answer(stop, content)]) } {
             let request = greeting()
             let got = Claude.new("k").ask<Review>(request)?
             assert got.value.is_some() == fits

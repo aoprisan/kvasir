@@ -8,7 +8,7 @@ priv fn question() -> Request {
     request
 }
 
-priv fn asked(status: u16, body: str) -> Result<Message, Error> needs { http.Client, http.ClientStubCtrl, std.sys.Clock } {
+priv fn asked(status: u16, body: str) -> Result<Message, Error> needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Random } {
     http.ClientStubCtrl.on_post("/v1/messages", status, body)
     try Claude.new("test-key").create(question())
 }
@@ -60,13 +60,13 @@ test "a body that isn't a message is garbled, never a trap" {
 }
 
 test "create returns the message" {
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0 } {
         assert asked(200, ANSWER)?.id == "msg_1"
     }
 }
 
 test "an API error keeps its kind, message and request id" {
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0 } {
         let result = asked(529, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"},"request_id":"req_9"}"#)
         let .Err(error) = result else { return assert false }
         assert error == Error.Api { failure: Failure { status: .Some(529), kind: "overloaded_error", message: "Overloaded", request_id: .Some("req_9") } }
@@ -83,7 +83,7 @@ test "x-should-retry wins over the status" {
 }
 
 test "without a key nothing is sent" {
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0 } {
         let result = try Claude.new(" ").create(question())
         assert result == .Err(.Setup { why: "the API key is empty" })
     }

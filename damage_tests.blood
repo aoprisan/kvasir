@@ -1,0 +1,72 @@
+namespace kvasir
+
+// A server, a proxy or a cut line can send anything. An error is fine, a trap is not.
+
+/// The same damage every time: bytes changed, cut out, doubled, or replaced by what breaks parsers.
+@derive(Copy)
+priv struct Damager { seed: u64 }
+
+priv fn Damager.pick(mut d: Damager, below: u64) -> u64 {
+    d.seed = std.u64.wrapping_add(std.u64.wrapping_mul(d.seed, 6_364_136_223_846_793_005), 1_442_695_040_888_963_407)
+    (d.seed >> 33) % below
+}
+
+priv fn Damager.damage(mut d: Damager, text: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(text)
+    for _ in 0..d.pick(3) + 1 {
+        if bytes.is_empty() { return bytes }
+        let at = d.pick(bytes.len())
+        let end = std.num.min(at + d.pick(12), bytes.len())
+        let middle: Vec<u8> = match d.pick(5) {
+            0 => [],
+            1 => [d.pick(256).to_u8()],
+            2 => {
+                let twice = bytes[at..end].to_vec()
+                twice.append_copy(bytes[at..end].to_vec())
+                twice
+            },
+            3 => std.bytes.of_str(["null", "-1", "1e999", "18446744073709551616", "[[[[", "{}", "\"\\ud800\"", "\"", "\n\n", "NaN"][d.pick(10)]),
+            _ => return bytes[0..at].to_vec(),
+        }
+        let out = bytes[0..at].to_vec()
+        out.append_copy(middle)
+        out.append_copy(bytes[end..bytes.len()].to_vec())
+        bytes = out
+    }
+    bytes
+}
+
+test "no damaged answer makes a parser trap" {
+    let d = Damager { seed: 1 }
+    let whole = "{\"id\":\"m\",\"model\":\"m\",\"content\":[{\"type\":\"text\",\"text\":\"În \\u00e9\"},$TWO_CALLS],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_input_tokens\":2}}"
+    let good: u64 = 0
+    for _ in 0..4_000 {
+        let body = std.text.from_utf8_lossy(d.damage(whole))
+        if (try read_message(body, .None)) is .Ok(message) {
+            good += 1
+            let request = greeting()
+            request.reply(message)
+            for call in request.calls() { let _ = call.answer<Skill> { _ => Output.text("") } }
+            let _ = request.to_json()
+        }
+        let _ = read_failure(500, std.text.from_utf8_lossy(d.damage(r#"{"type":"error","error":{"type":"overloaded_error","message":"x"},"request_id":"r"}"#)))
+    }
+    // Some damage does no harm, so the rest of the way was tested too.
+    assert good > 100
+}
+
+test "no damaged stream makes the reader trap or go on forever" {
+    let d = Damager { seed: 2 }
+    let whole = sse(events())
+    for _ in 0..1_500 {
+        let reader = Reader.new(.None)
+        reader.push(d.damage(whole))
+        let count: u64 = 0
+        loop {
+            let next = try reader.next()
+            if next is .Ok(.Some(_)) { count += 1 } else { break }
+            assert count < 1_000
+        }
+        let _ = try reader.finish()
+    }
+}

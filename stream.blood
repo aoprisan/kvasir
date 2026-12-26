@@ -16,7 +16,7 @@ pub enum Event {
 
 /// Push bytes, take events until `.None`, push more. The bytes may be cut anywhere.
 pub struct Reader {
-    priv parser: http.SseParser
+    priv events: Sse
     priv bytes: Vec<u8>
     priv at: u64
     priv request_id: Option<str>
@@ -34,16 +34,17 @@ priv struct Growing {
     index: u64
     /// `content_block` of `content_block_start`, as it arrived.
     start: str
-    text: Option<str> = .None
-    thinking: Option<str> = .None
-    signature: Option<str> = .None
+    /// What the deltas add up to.
+    text: str = ""
+    thinking: str = ""
+    signature: str = ""
     citations: Vec<str> = []
     input: str = ""
 }
 
 pub fn Reader.new(request_id: Option<str>) -> Reader {
     Reader {
-        parser: http.SseParser.new(), bytes: [], at: 0, request_id: request_id.clone(), started: false,
+        events: Sse {}, bytes: [], at: 0, request_id: request_id.clone(), started: false,
         message: Message { id: "", model: "", content: [], stop_reason: .None, usage: Usage {}, request_id: .None },
         open: [], closed: [], done: false,
     }
@@ -63,11 +64,8 @@ pub fn Reader.push(mut reader: Reader, bytes: [u8]) {
 /// stream is `Error.Api` without a status.
 pub fn Reader.next(mut reader: Reader) -> Option<Event> fails { Error } {
     if reader.done { return .None }
-    let found = try { reader.parser.step(reader.bytes, mut reader.at)? } catch {
-        http.BadReply { .. } => fail .Garbled { why: "an event is too large or not UTF-8" },
-    }
-    let .Some(event) = found else { return .None }
-    let result = try { reader.take(event.data)? } catch {
+    let .Some(data) = next_data(mut reader.events, reader.bytes, mut reader.at)? else { return .None }
+    let result = try { reader.take(data)? } catch {
         std.json.Bad { .. } => fail .Garbled { why: "an event doesn't have the shape it should" },
         _ => ?,
     }
@@ -120,9 +118,13 @@ priv fn Reader.take(mut reader: Reader, json: str) -> Event fails { Error, std.j
         "message_delta" => {
             let delta = from.field("delta")?
             if delta.opt_str("stop_reason")? is .Some(reason) { reader.message.stop_reason = .Some(stop_reason(reason)) }
+            if delta.opt_str("stop_sequence")? is .Some(text) { reader.message.stop_sequence = .Some(text) }
             if opt_raw(delta, "stop_details")? is .Some(details) { reader.message.stop_details = .Some(details) }
             if container_id(delta)? is .Some(id) { reader.message.container = .Some(id) }
-            if from.opt_field("usage")? is .Some(usage) { take_counts(mut reader.message.usage, usage)? }
+            if from.opt_field("usage")? is .Some(usage) {
+                take_counts(mut reader.message.usage, usage)?
+                reader.message.usage_raw = merged(reader.message.usage_raw, usage)?
+            }
         },
         "message_stop" => {
             // A tool call can stay open to the end, and must not be run then. Text is of use without its
@@ -154,17 +156,16 @@ priv fn Reader.grow(mut reader: Reader, index: u64, delta: std.json.Cursor, json
     match delta.field("type")?.as_str()? {
         "text_delta" => {
             let text = delta.field("text")?.as_str()?
-            reader.open[at].text = .Some("${reader.open[at].text ?? ""}$text")
+            reader.open[at].text.push(text)
             return .Text { text }
         },
         "thinking_delta" => {
             let thinking = delta.field("thinking")?.as_str()?
-            reader.open[at].thinking = .Some("${reader.open[at].thinking ?? ""}$thinking")
+            reader.open[at].thinking.push(thinking)
             return .Thinking { thinking }
         },
         "signature_delta" => {
-            let signature = delta.field("signature")?.as_str()?
-            reader.open[at].signature = .Some("${reader.open[at].signature ?? ""}$signature")
+            reader.open[at].signature.push(delta.field("signature")?.as_str()?)
         },
         "citations_delta" => reader.open[at].citations.push(raw_json(delta.field("citation")?)?),
         "input_json_delta" => reader.open[at].input.push(delta.field("partial_json")?.as_str()?),
@@ -188,7 +189,7 @@ priv fn finished(block: Growing) -> (Received, Option<str>) fails { std.json.Bad
     let start = std.json.Cursor.new(std.bytes.of_str(block.start))
     let changes: Vec<(str, str)> = []
     for (name, more) in [("text", block.text.clone()), ("thinking", block.thinking.clone()), ("signature", block.signature.clone())] {
-        if more is .Some(text) { changes.push((name.clone(), std.json.encode("${start.str_or(name, "")?}$text"))) }
+        if !more.is_empty() { changes.push((name.clone(), std.json.encode("${start.str_or(name, "")?}$more"))) }
     }
     if !block.citations.is_empty() {
         let all: Vec<str> = []
@@ -225,6 +226,16 @@ priv fn is_object(json: str) -> bool {
     if !json.trim().starts_with("{") { return false }
     try { let _ = std.json.format_pretty(json)?
         true } catch { std.json.Bad { .. } => false }
+}
+
+/// The object `old` with the fields of `new` that aren't null.
+priv fn merged(old: str, new: std.json.Cursor) -> str fails { std.json.Bad } {
+    let changes: Vec<(str, str)> = []
+    let at = new
+    while at.next_field()? is .Some(field) {
+        if field.value.kind()? != .Null { changes.push((std.text.from_utf8_lossy(field.key_raw), raw_json(field.value)?)) }
+    }
+    with_fields(std.json.Cursor.new(std.bytes.of_str(old)), changes)?
 }
 
 /// The object at `from` with some fields replaced, or added at the end. The other bytes stay as they are.

@@ -32,16 +32,17 @@ pub struct Limits {
 /// How a tool loop ended.
 @derive(Eq, Show)
 pub struct Run {
-    /// The last answer. It is already part of the request.
+    /// The last answer. It is already part of the request, unless it was refused.
     pub message: Message
     pub requests: u32
     /// Of all answers together.
     pub usage: Usage
+    priv finished: bool
 }
 
 /// False if `max_requests` came before the end. Call the loop again with the same request to carry on.
 pub fn Run.is_finished(run: Run) -> bool {
-    !(run.message.stop_reason is .Some(.ToolUse | .PauseTurn))
+    run.finished
 }
 
 /// Asks, runs the tools Claude calls, and asks again with their results, until Claude is done:
@@ -57,31 +58,45 @@ pub fn Run.is_finished(run: Run) -> bool {
 ///
 /// Any other end than a finished turn, such as `max_tokens` or a refusal, ends the loop too: check
 /// `run.message`.
-pub fn Claude.run_tools(claude: Claude, mut request: Request, handler: Call -> Output fails E) -> Run needs { http.Client, std.sys.Clock } fails { Error, E } {
+pub fn Claude.run_tools(claude: Claude, mut request: Request, handler: Call -> Output fails E) -> Run needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error, E } {
     claude.run_tools_by(mut request, Limits {}, handler)?
 }
 
 /// `run_tools` with limits of your own.
-pub fn Claude.run_tools_by(claude: Claude, mut request: Request, limits: Limits, handler: Call -> Output fails E) -> Run needs { http.Client, std.sys.Clock } fails { Error, E } {
+pub fn Claude.run_tools_by(claude: Claude, mut request: Request, limits: Limits, handler: Call -> Output fails E) -> Run needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error, E } {
+    tool_loop(mut request, limits, handler) { asked => claude.create_by(asked, limits.deadline)? }?
+}
+
+/// `run_tools_by` that calls `on_event` while Claude writes, as `stream` does. `handler` runs between two
+/// answers, never during one. If a stream breaks off, nothing of that answer is in the request.
+/// The two can't change the same variable of yours.
+pub fn Claude.stream_tools(claude: Claude, mut request: Request, limits: Limits, on_event: Event -> () fails E, handler: Call -> Output fails E) -> Run needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error, E } {
+    tool_loop(mut request, limits, handler) { asked => claude.stream_by(asked, limits.deadline, on_event)? }?
+}
+
+/// The loop; `answer` gets the next message.
+priv fn tool_loop(mut request: Request, limits: Limits, handler: Call -> Output fails E, answer: Request -> Message fails E) -> Run fails { E } {
     request.run_calls(handler)?
     let requests: u32 = 0
     let usage = Usage {}
     loop {
-        let message = claude.create_by(request, limits.deadline)?
+        let message = answer(request)?
         requests += 1
-        usage.add(message.usage)
+        add_usage(mut usage, message.usage)
         request.reply(message)
         let more = match message.stop_reason {
-            .Some(.ToolUse) => !request.calls().is_empty(),
+            .Some(.ToolUse) => has_calls(message),
             .Some(.PauseTurn) => true,
-            _ => {
-                request.decline_calls()
-                false
-            },
+            _ => false,
         }
-        if !more || requests >= limits.max_requests { return Run { message, requests, usage } }
+        if !more || requests >= limits.max_requests { return Run { message, requests, usage, finished: !more } }
         request.run_calls(handler)?
     }
+}
+
+priv fn has_calls(message: Message) -> bool {
+    for part in message.content { if part.block is .ToolUse { .. } { return true } }
+    false
 }
 
 /// The calls of the last answer that have no result yet.
@@ -99,19 +114,18 @@ pub fn Request.calls(request: Request) -> Vec<Call> {
 }
 
 /// Runs the calls of the last answer, one after the other, and adds their results. This is the step of
-/// `run_tools` for a loop of your own, such as one over `stream`: do it only if the stop reason is
-/// `.ToolUse`, since the input of other calls can be incomplete.
+/// `run_tools` for a loop of your own: `reply`, `run_calls`, and ask again.
 pub fn Request.run_calls(mut request: Request, handler: Call -> Output fails E) fails { E } {
     for call in request.calls() {
         let output = handler(call)?
-        request.add_result(call.id, output)
+        add_result(mut request, call.id, output)
     }
 }
 
-/// Answers the calls of the last answer with an error, without running them. The API refuses a
+/// Answers the calls of the last answer with an error, without running them, to go on with something else. The API refuses a
 /// conversation in which a call has no result.
 pub fn Request.decline_calls(mut request: Request) {
-    for call in request.calls() { request.add_result(call.id, Output.error("not run: the answer ended early")) }
+    for call in request.calls() { add_result(mut request, call.id, Output.error("not run: the answer ended early")) }
 }
 
 /// Reads the call as one of the tools of `T`. An unknown name or input that doesn't fit becomes an error
@@ -127,15 +141,15 @@ pub fn Call.answer<T: std.Json + Tools>(call: Call, handler: T -> Output fails E
     handler(tool)?
 }
 
-priv fn Usage.add(mut usage: Usage, more: Usage) {
-    usage.input_tokens += more.input_tokens
-    usage.output_tokens += more.output_tokens
+priv fn add_usage(mut usage: Usage, more: Usage) {
+    usage.input_tokens = std.u64.saturating_add(usage.input_tokens, more.input_tokens)
+    usage.output_tokens = std.u64.saturating_add(usage.output_tokens, more.output_tokens)
     usage.cache_creation_input_tokens = sum(usage.cache_creation_input_tokens, more.cache_creation_input_tokens)
     usage.cache_read_input_tokens = sum(usage.cache_read_input_tokens, more.cache_read_input_tokens)
 }
 
 priv fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    if a is .None && b is .None { .None } else { .Some((a ?? 0) + (b ?? 0)) }
+    if a is .None && b is .None { .None } else { .Some(std.u64.saturating_add(a ?? 0, b ?? 0)) }
 }
 
 priv fn last_answer(request: Request) -> Option<u64> {
@@ -149,6 +163,7 @@ priv fn result_of(part: Part) -> Option<str> {
     match part {
         .ToolResult { id, .. } | .ToolResultParts { id, .. } => .Some(id.clone()),
         .Cached { part: inner, .. } => result_of(inner.view()),
+        .Raw { json } => try { std.json.Cursor.new(std.bytes.of_str(json)).opt_str("tool_use_id")? } catch { std.json.Bad { .. } => .None },
         _ => .None,
     }
 }
@@ -165,7 +180,7 @@ priv fn has_result(request: Request, from: u64, id: str) -> bool {
 
 /// Puts a result right after the last answer, behind the results already there and before anything else,
 /// as the API wants it.
-priv fn Request.add_result(mut request: Request, id: str, output: Output) {
+priv fn add_result(mut request: Request, id: str, output: Output) {
     let result: Part = if output.parts.is_empty() {
         .ToolResult { id: id.clone(), content: output.content.clone(), is_error: output.is_error }
     } else { .ToolResultParts { id: id.clone(), parts: output.parts.clone(), is_error: output.is_error } }

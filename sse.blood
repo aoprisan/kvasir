@@ -1,0 +1,67 @@
+/// Server-sent events, as the HTML standard defines them. Pure.
+///
+/// `http.SseParser` does the same but refuses a line over 1 MiB. Claude sends the result of a server tool in
+/// one line, and a PDF that it fetched is larger than that.
+namespace kvasir
+
+priv struct Sse {
+    /// The line that is still arriving, and the data of the event so far.
+    line: Vec<u8> = []
+    data: Vec<u8> = []
+    has_data: bool = false
+    /// Whether the last byte was a `\r`, which a `\n` may belong to.
+    after_cr: bool = false
+    first: bool = true
+    /// The most bytes of one event.
+    most: u64 = EVENT_MAX_BYTES
+}
+
+/// Reads `bytes` from `at` on until an event is complete, and returns its data. `.None` means that all of
+/// them are read. Keep the same `Sse` for the whole stream.
+priv fn next_data(mut sse: Sse, bytes: Vec<u8>, mut at: u64) -> Option<str> fails { Error } {
+    while at < bytes.len() {
+        if sse.after_cr {
+            sse.after_cr = false
+            if bytes[at] == '\n' {
+                at += 1
+                continue
+            }
+        }
+        let end = std.bytes.find_byte2(bytes, at, bytes.len(), '\r', '\n')
+        if sse.line.len() + sse.data.len() + (end - at) > sse.most { fail .Garbled { why: "an event is too large" } }
+        sse.line.append_copy(bytes[at..end].to_vec())
+        at = end
+        if end == bytes.len() { return .None }
+        sse.after_cr = bytes[end] == '\r'
+        at += 1
+        if sse.end_line() {
+            let data = move sse.data
+            sse.data = []
+            sse.has_data = false
+            return .Some(try { std.text.from_utf8(data)? } catch { _ => fail .Garbled { why: "an event is not UTF-8" } })
+        }
+    }
+    .None
+}
+
+/// Takes in the finished line, and says whether it ended an event. The kind of the event is not needed: it
+/// is in the data as well.
+priv fn Sse.end_line(mut sse: Sse) -> bool {
+    let line = move sse.line
+    sse.line = []
+    // A byte order mark may come first.
+    let from: u64 = if sse.first && line.len() >= 3 && line[0] == 0xEF && line[1] == 0xBB && line[2] == 0xBF { 3 } else { 0 }
+    sse.first = false
+    if line.len() == from { return sse.has_data }
+    if line.len() < from + 4 || line[from..from + 4] != std.bytes.of_str("data") { return false }
+    let start = from + 4
+    if start < line.len() {
+        if line[start] != ':' { return false }
+        start += 1
+        if start < line.len() && line[start] == ' ' { start += 1 }
+    }
+    if sse.has_data { sse.data.push('\n') }
+    sse.has_data = true
+    sse.data.append_copy(line[start..line.len()].to_vec())
+    false
+}
