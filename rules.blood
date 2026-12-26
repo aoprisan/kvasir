@@ -1,0 +1,52 @@
+/// What the API would refuse anyway, found before anything is sent. Pure.
+namespace kvasir
+
+/// Fails with `Setup` for a field that is there twice, and for what API version 2026-10-21 refuses.
+priv fn check(claude: Claude, request: Request) fails { Error } {
+    let seen: Vec<str> = []
+    for (name, _) in fields_of(request) {
+        // JSON would take it, and nobody could say which one counts.
+        if seen.contains(name) { fail refused("`$name` is set twice, once in `extra`") }
+        seen.push(name.clone())
+    }
+    if claude.api_version < API_VERSION { return }
+    for name in ["temperature", "top_p", "top_k"] {
+        if seen.contains(name) { fail refused("`$name` is gone since API version 2026-10-21") }
+    }
+    for i in 0..request.turns.len() {
+        match request.turns[i] {
+            .User { parts } => for part in parts {
+                if cites(part_json(part)) { fail refused("turns[$i]: only text of an answer can have `citations`") }
+            },
+            .Assistant { raw } => for json in raw {
+                if kind_of(json) is .Some("document") { fail refused("turns[$i]: a document belongs in a user turn") }
+            },
+            .System { .. } => (),
+        }
+    }
+}
+
+priv fn refused(why: str) -> Error { .Setup { why: why.clone() } }
+
+/// Whether a block, or one inside it, is a text with citations. What isn't JSON is left to the API.
+priv fn cites(json: str) -> bool {
+    // Most parts are plain text, and can be large.
+    if !json.contains("\"citations\"") { return false }
+    try { cites_at(std.json.Cursor.new(std.bytes.of_str(json)))? } catch { std.json.Bad { .. } => false }
+}
+
+priv fn cites_at(block: std.json.Cursor) -> bool fails { std.json.Bad } {
+    match block.str_or("type", "")? {
+        "text" => {
+            let .Some(citations) = block.opt_field("citations")? else { return false }
+            citations.next_elem()? is .Some(_)
+        },
+        "search_result" | "tool_result" => {
+            let .Some(content) = block.opt_field("content")? else { return false }
+            if content.kind()? != .Array { return false }
+            while content.next_elem()? is .Some(inner) { if cites_at(inner)? { return true } }
+            false
+        },
+        _ => false,
+    }
+}

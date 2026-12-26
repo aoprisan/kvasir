@@ -7,10 +7,18 @@ pub struct Call { pub id: str, pub name: str, pub input: str }
 
 /// What a tool says to Claude. An error doesn't end the loop: Claude reads it and can try another way.
 @derive(Eq, Show)
-pub struct Output { pub content: str, pub is_error: bool = false }
+pub struct Output {
+    pub content: str
+    pub is_error: bool = false
+    /// Images, documents or search results. If there are any, `content` is not sent.
+    pub parts: Vec<Part> = []
+}
 
 pub fn Output.text(content: str) -> Output { Output { content: content.clone() } }
 pub fn Output.error(content: str) -> Output { Output { content: content.clone(), is_error: true } }
+
+/// Images, documents or search results as the result.
+pub fn Output.parts(move parts: Vec<Part>) -> Output { Output { content: "", parts } }
 
 /// Limits of `Claude.run_tools_by`.
 @derive(Copy, Eq, Show)
@@ -136,11 +144,20 @@ priv fn last_answer(request: Request) -> Option<u64> {
     found
 }
 
+/// The id of the call that a part answers.
+priv fn result_of(part: Part) -> Option<str> {
+    match part {
+        .ToolResult { id, .. } | .ToolResultParts { id, .. } => .Some(id.clone()),
+        .Cached { part: inner, .. } => result_of(inner.view()),
+        _ => .None,
+    }
+}
+
 /// Whether one of the turns from `from` on answers the call `id`.
 priv fn has_result(request: Request, from: u64, id: str) -> bool {
     for i in from..request.turns.len() {
         if request.turns[i] is .User { parts } {
-            for part in parts { if part is .ToolResult { id: answered, .. } && answered == id { return true } }
+            for part in parts { if result_of(part) is .Some(answered) && answered == id { return true } }
         }
     }
     false
@@ -149,17 +166,25 @@ priv fn has_result(request: Request, from: u64, id: str) -> bool {
 /// Puts a result right after the last answer, behind the results already there and before anything else,
 /// as the API wants it.
 priv fn Request.add_result(mut request: Request, id: str, output: Output) {
-    let result = Part.ToolResult { id: id.clone(), content: output.content.clone(), is_error: output.is_error }
+    let result: Part = if output.parts.is_empty() {
+        .ToolResult { id: id.clone(), content: output.content.clone(), is_error: output.is_error }
+    } else { .ToolResultParts { id: id.clone(), parts: output.parts.clone(), is_error: output.is_error } }
     let at = (last_answer(request) ?? request.turns.len()) + 1
-    if at >= request.turns.len() {
-        request.turns.push(.User { parts: [result] })
+    if at >= request.turns.len() || !(request.turns[at] is .User { .. }) {
+        let turns: Vec<Turn> = []
+        for i in 0..request.turns.len() {
+            if i == at { turns.push(.User { parts: [result.clone()] }) }
+            turns.push(request.turns[i].clone())
+        }
+        if at >= request.turns.len() { turns.push(.User { parts: [result] }) }
+        request.turns = turns
         return
     }
     let old = request.turns[at].clone()
     let .User { parts } = old else { return }
     let (all, placed): (Vec<Part>, bool) = ([], false)
     for part in move parts {
-        if !placed && !(part is .ToolResult { .. }) {
+        if !placed && result_of(part) is .None {
             all.push(result.clone())
             placed = true
         }

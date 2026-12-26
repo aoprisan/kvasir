@@ -281,3 +281,10 @@ test "the caller can stop a stream by failing" {
         assert http.ClientStubCtrl.open_body_count() == 0
     }
 }
+
+test "the reason of a refusal and the container come at the end of a stream" {
+    let (message, _) = read([sse([START, r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"category":"bio"},"container":{"id":"c9"}},"usage":{}}"#, STOP])])?
+    assert message.is_refusal()
+    assert message.stop_details == .Some(r#"{"category":"bio"}"#)
+    assert message.container == .Some("c9")
+}

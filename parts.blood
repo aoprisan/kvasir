@@ -1,0 +1,188 @@
+/// The kinds of content and settings a request can have, and their JSON. Pure.
+namespace kvasir
+
+/// Where the bytes of an image or a document come from.
+@derive(Eq, Show)
+pub enum Source {
+    /// Base64 without line breaks. `Source.bytes` makes one.
+    Base64 { media_type: str, data: str }
+    Url { url: str }
+    /// A file sent with `Claude.upload_file`, by its id.
+    File { id: str }
+    /// Plain text, for a document. Claude cites it sentence by sentence.
+    Text { text: str }
+    /// Pieces of your own, for a document. Claude cites whole pieces.
+    Pieces { texts: Vec<str> }
+}
+
+/// `media_type` is such as "image/png" or "application/pdf".
+pub fn Source.bytes(media_type: str, bytes: [u8]) -> Source {
+    .Base64 { media_type: media_type.clone(), data: base64(bytes) }
+}
+
+/// How long a prompt stays in the cache after its last use. An hour costs more to write.
+@derive(Copy, Eq, Show)
+pub enum Cache { FiveMinutes, OneHour }
+
+/// Whether Claude thinks before it answers. Which kinds a model takes is in its documentation.
+@derive(Copy, Eq, Show)
+pub enum Thinking {
+    /// Claude decides how much. The newest models do this without being asked.
+    Adaptive { display: Option<Display> }
+    /// For older models. `budget_tokens` is at least 1024 and less than `max_tokens`.
+    Enabled { budget_tokens: u64 }
+    /// Many of the newest models refuse this.
+    Disabled
+    /// Only for Claude Sonnet 5.5.
+    BetweenTools
+}
+
+/// What is shown of the thinking. It costs the same.
+@derive(Copy, Eq, Show)
+pub enum Display { Summarized, Omitted, Updates, Titles }
+
+/// How much work Claude puts in.
+@derive(Copy, Eq, Show)
+pub enum Effort { Low, Medium, High, Xhigh, Max }
+
+@derive(Eq, Show)
+pub enum ToolChoice {
+    /// Claude decides. With `one_at_a_time` it calls at most one tool per answer.
+    Auto { one_at_a_time: bool }
+    None
+    /// Any tool, but at least one. The newest models refuse this, and `Tool` too. Not for `run_tools`: the
+    /// loop would never end by itself.
+    Any
+    Tool { name: str }
+}
+
+/// A tool that runs at Anthropic. Its calls and results are blocks of the answer, and need no handler.
+@derive(Eq, Show)
+pub enum ServerTool {
+    WebSearch { limits: WebLimits }
+    /// Reads pages whose address is already in the conversation.
+    WebFetch { limits: WebLimits, citations: bool, max_content_tokens: Option<u64> }
+    /// Runs code in a container, which `Request.reply` takes over for the next request.
+    CodeExecution
+    /// Another tool or another version, as JSON.
+    Raw { json: str }
+}
+
+/// Domains go without "https://". The API takes `allowed` or `blocked`, not both.
+@derive(Eq, Show)
+pub struct WebLimits {
+    pub max_uses: Option<u64> = .None
+    pub allowed: Vec<str> = []
+    pub blocked: Vec<str> = []
+}
+
+/// Who answers instead if a model refuses.
+@derive(Eq, Show)
+pub enum Fallbacks {
+    /// The API picks a model by the reason of the refusal.
+    Default
+    /// One to three models, tried in this order.
+    Models { models: Vec<str> }
+}
+
+priv fn base64(bytes: [u8]) -> str {
+    let out: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(bytes.len, .Standard), 0u8)
+    let _ = std.enc.base64_encode_into(bytes, .Standard, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn source_json(source: Source) -> str {
+    match source {
+        .Base64 { media_type, data } => "{\"type\":\"base64\",\"media_type\":${std.json.encode(media_type)},\"data\":${std.json.encode(data)}}",
+        .Url { url } => "{\"type\":\"url\",\"url\":${std.json.encode(url)}}",
+        .File { id } => "{\"type\":\"file\",\"file_id\":${std.json.encode(id)}}",
+        .Text { text } => "{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":${std.json.encode(text)}}",
+        .Pieces { texts } => "{\"type\":\"content\",\"content\":${texts_json(texts)}}",
+    }
+}
+
+/// Text blocks, one for each text.
+priv fn texts_json(texts: Vec<str>) -> str {
+    let all: Vec<str> = []
+    for text in texts { all.push("{\"type\":\"text\",\"text\":${std.json.encode(text)}}") }
+    "[${std.text.join(all, ",")}]"
+}
+
+priv fn cache_json(cache: Cache) -> str {
+    match cache {
+        .FiveMinutes => r#"{"type":"ephemeral"}"#,
+        .OneHour => r#"{"type":"ephemeral","ttl":"1h"}"#,
+    }
+}
+
+/// Adds `cache_control` to a JSON object. Anything else stays as it is, for the API to refuse.
+priv fn with_cache(json: str, cache: Cache) -> str {
+    let whole = json.trim()
+    if !whole.ends_with("}") { return json.clone() }
+    let start = whole[0..whole.len() - 1]
+    let comma = if start.trim().ends_with("{") { "" } else { "," }
+    "$start$comma\"cache_control\":${cache_json(cache)}}"
+}
+
+priv fn thinking_json(thinking: Thinking) -> str {
+    match thinking {
+        .Adaptive { display } => match display {
+            .Some(how) => "{\"type\":\"adaptive\",\"display\":\"${display_name(how)}\"}",
+            .None => r#"{"type":"adaptive"}"#,
+        },
+        .Enabled { budget_tokens } => "{\"type\":\"enabled\",\"budget_tokens\":$budget_tokens}",
+        .Disabled => r#"{"type":"disabled"}"#,
+        .BetweenTools => r#"{"type":"between_tools"}"#,
+    }
+}
+
+priv fn display_name(display: Display) -> str {
+    match display { .Summarized => "summarized", .Omitted => "omitted", .Updates => "updates", .Titles => "titles" }
+}
+
+priv fn effort_name(effort: Effort) -> str {
+    match effort { .Low => "low", .Medium => "medium", .High => "high", .Xhigh => "xhigh", .Max => "max" }
+}
+
+priv fn choice_json(choice: ToolChoice) -> str {
+    match choice {
+        .Auto { one_at_a_time } => if one_at_a_time { r#"{"type":"auto","disable_parallel_tool_use":true}"# } else { r#"{"type":"auto"}"# },
+        .None => r#"{"type":"none"}"#,
+        .Any => r#"{"type":"any"}"#,
+        .Tool { name } => "{\"type\":\"tool\",\"name\":${std.json.encode(name)}}",
+    }
+}
+
+priv fn server_tool_json(tool: ServerTool) -> str {
+    match tool {
+        .WebSearch { limits } => "{\"type\":\"web_search_20260318\",\"name\":\"web_search\"${limits_json(limits)}}",
+        .WebFetch { limits, citations, max_content_tokens } => {
+            let out = "{\"type\":\"web_fetch_20260318\",\"name\":\"web_fetch\"${limits_json(limits)}"
+            if citations { out.push(r#","citations":{"enabled":true}"#) }
+            if max_content_tokens is .Some(n) { out.push(",\"max_content_tokens\":$n") }
+            out.push("}")
+            out
+        },
+        .CodeExecution => r#"{"type":"code_execution_20260521","name":"code_execution"}"#,
+        .Raw { json } => json.clone(),
+    }
+}
+
+priv fn limits_json(limits: WebLimits) -> str {
+    let out = ""
+    if limits.max_uses is .Some(n) { out.push(",\"max_uses\":$n") }
+    if !limits.allowed.is_empty() { out.push(",\"allowed_domains\":${std.json.encode(limits.allowed)}") }
+    if !limits.blocked.is_empty() { out.push(",\"blocked_domains\":${std.json.encode(limits.blocked)}") }
+    out
+}
+
+priv fn fallbacks_json(fallbacks: Fallbacks) -> str {
+    match fallbacks {
+        .Default => "\"default\"",
+        .Models { models } => {
+            let all: Vec<str> = []
+            for model in models { all.push("{\"model\":${std.json.encode(model)}}") }
+            "[${std.text.join(all, ",")}]"
+        },
+    }
+}

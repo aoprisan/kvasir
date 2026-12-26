@@ -192,3 +192,11 @@ test "an error in the middle leaves a request that can go again, and the deadlin
         assert !ran
     }
 }
+
+test "a result can be more than text, and counts as a result" {
+    let request = greeting()
+    request.turns.push(.Assistant { raw: [r#"{"type":"tool_use","id":"t1","name":"a","input":{}}"#] })
+    request.run_calls { _ => Output.parts([.Image { source: .File { id: "f" } }]) }
+    assert request.turns[2] == Turn.User { parts: [.ToolResultParts { id: "t1", parts: [.Image { source: .File { id: "f" } }], is_error: false }] }
+    assert request.calls().is_empty()
+}

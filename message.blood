@@ -21,6 +21,8 @@ pub enum Block {
 @derive(Eq, Show)
 pub enum StopReason {
     EndTurn, MaxTokens, StopSequence, ToolUse, PauseTurn, Refusal
+    /// The conversation fills the model's whole context window.
+    ContextFull
     /// One that is newer than this package.
     Other { reason: str }
 }
@@ -51,6 +53,10 @@ pub struct Message {
     pub usage: Usage
     /// Quote it when you report a problem to Anthropic.
     pub request_id: Option<str>
+    /// More about the stop, as JSON: for a refusal its `category` and `explanation`.
+    pub stop_details: Option<str> = .None
+    /// The id of the container in which code ran. `Request.reply` takes it over.
+    pub container: Option<str> = .None
     /// Pieces of a stream that could not become part of `content`, as JSON or cut-off JSON: tool input that
     /// was cut off, blocks that never ended, and kinds of delta newer than this package. If it isn't empty,
     /// `Request.reply` sends an answer with something missing. Always empty after `create`.
@@ -66,6 +72,55 @@ pub fn Message.text(message: Message) -> str {
 
 /// Check this before you use the text: a refusal is a normal answer with status 200.
 pub fn Message.is_refusal(message: Message) -> bool { message.stop_reason == .Some(.Refusal) }
+
+/// Where a text comes from. Which fields there are depends on `kind`; `raw` has them all.
+@derive(Eq, Show)
+pub struct Citation {
+    /// Such as "page_location" or "web_search_result_location".
+    pub kind: str
+    pub cited_text: str
+    /// Of the document, the search result or the page.
+    pub title: Option<str>
+    /// The address of a page, or the `source` of a search result.
+    pub source: Option<str>
+    /// Which document or search result of the request, counted from 0.
+    pub index: Option<u64>
+    /// Characters or blocks from 0, or pages from 1.
+    pub start: Option<u64>
+    /// The first one that is no longer part of it.
+    pub end: Option<u64>
+    pub raw: str
+}
+
+/// The citations of a text. Empty for any other block.
+pub fn Received.citations(received: Received) -> Vec<Citation> {
+    if !(received.block is .Text { .. }) { return [] }
+    try { citations_at(std.json.Cursor.new(std.bytes.of_str(received.raw)))? } catch { std.json.Bad { .. } => [] }
+}
+
+priv fn citations_at(block: std.json.Cursor) -> Vec<Citation> fails { std.json.Bad } {
+    let all: Vec<Citation> = []
+    let .Some(list) = block.opt_field("citations")? else { return all }
+    while list.next_elem()? is .Some(from) {
+        let title = from.opt_str("title")?
+        if title is .None { title = from.opt_str("document_title")? }
+        let source = from.opt_str("url")?
+        if source is .None { source = from.opt_str("source")? }
+        all.push(Citation {
+            kind: from.str_or("type", "")?, cited_text: from.str_or("cited_text", "")?, title, source,
+            index: first_u64(from, ["document_index", "search_result_index"])?,
+            start: first_u64(from, ["start_char_index", "start_page_number", "start_block_index"])?,
+            end: first_u64(from, ["end_char_index", "end_page_number", "end_block_index"])?,
+            raw: raw_json(from)?,
+        })
+    }
+    all
+}
+
+priv fn first_u64(from: std.json.Cursor, names: Vec<str>) -> Option<u64> fails { std.json.Bad } {
+    for name in names { if from.opt_u64(name)? is .Some(n) { return .Some(n) } }
+    .None
+}
 
 /// Reads the body of a successful response.
 pub fn read_message(body: str, request_id: Option<str>) -> Message fails { Error } {
@@ -87,6 +142,7 @@ priv fn message_at(from: std.json.Cursor, request_id: Option<str>) -> Message fa
         id: from.field("id")?.as_str()?,
         model: from.field("model")?.as_str()?,
         content, stop_reason: stop, usage, request_id: request_id.clone(),
+        stop_details: opt_raw(from, "stop_details")?, container: container_id(from)?,
     }
 }
 
@@ -111,8 +167,18 @@ priv fn stop_reason(reason: str) -> StopReason {
         "tool_use" => .ToolUse,
         "pause_turn" => .PauseTurn,
         "refusal" => .Refusal,
+        "model_context_window_exceeded" => .ContextFull,
         _ => .Other { reason: reason.clone() },
     }
+}
+
+/// The field as JSON, if it is there and not null.
+priv fn opt_raw(from: std.json.Cursor, name: str) -> Option<str> fails { std.json.Bad } {
+    match from.opt_field(name)? { .Some(value) => .Some(raw_json(value)?), .None => .None }
+}
+
+priv fn container_id(from: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match from.opt_field("container")? { .Some(container) => container.opt_str("id")?, .None => .None }
 }
 
 priv fn raw_json(value: std.json.Cursor) -> str fails { std.json.Bad } {

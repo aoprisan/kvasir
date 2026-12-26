@@ -219,11 +219,15 @@ priv fn text(mut b: std.meta.Builder, push: std.meta.Def, out: std.meta.Expr, va
 
 /// The API takes letters, digits, `_` and `-`, at most 128.
 priv fn check_name(name: str, field: str) fails { std.meta.Refused } {
-    let fits = !name.is_empty() && name.len() <= 128
+    if !is_name(name, 128) { fail refuse(field, "a tool's name is 1 to 128 letters, digits, `_` or `-`") }
+}
+
+priv fn is_name(name: str, most: u64) -> bool {
+    if name.is_empty() || name.len() > most { return false }
     for c in std.bytes.of_str(name) {
-        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { fits = false }
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { return false }
     }
-    if !fits { fail refuse(field, "a tool's name is 1 to 128 letters, digits, `_` or `-`") }
+    true
 }
 
 /// Refuses the `@std.Json` settings that would make the names in the schema differ from those it reads.

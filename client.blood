@@ -39,15 +39,8 @@ pub fn Claude.create(claude: Claude, request: Request) -> Message needs { http.C
 /// It fails with `TimedOut` if the time runs out during a try, and with the last error if there is no time
 /// left for another one.
 pub fn Claude.create_by(claude: Claude, request: Request, deadline: Deadline) -> Message needs { http.Client, std.sys.Clock } fails { Error } {
-    let body = request.to_json()
-    let retries: u32 = 0
-    loop {
-        match try claude.create_once(body, deadline) {
-            .Ok(message) => return message,
-            .Err(error) => claude.pause(error, retries, deadline)?,
-        }
-        retries += 1
-    }
+    let resp = call(claude, message_call(claude, request, "/v1/messages")?, deadline)?
+    read_message(body_of(resp), header(resp.headers, "request-id"))?
 }
 
 /// `create` that calls `on_event` while Claude writes, and then returns the same `Message`:
@@ -65,7 +58,10 @@ pub fn Claude.stream(claude: Claude, request: Request, on_event: Event -> () fai
 
 /// `stream` that is over by `deadline`, also if Claude is still writing.
 pub fn Claude.stream_by(claude: Claude, request: Request, deadline: Deadline, on_event: Event -> () fails E) -> Message needs { http.Client, std.sys.Clock } fails { Error, E } {
-    let opened = claude.open_stream(request.to_stream_json(), deadline)?
+    let ask = message_call(claude, request, "/v1/messages")?
+    ask.body = .Json { data: request.to_stream_json() }
+    ask.max_bytes = STREAM_MAX_BYTES
+    let opened = open_stream(claude, ask, deadline)?
     let reader = Reader.new(header(opened.headers, "request-id"))
     let (_, _, handle) = opened.into_parts()
     defer http.Client.close_body_quiet(move handle)
@@ -90,20 +86,69 @@ priv fn Claude.pause(claude: Claude, error: Error, retries: u32, deadline: Deadl
     std.sys.Clock.sleep(std.time.nanos(std.u64.saturating_mul(wait, 1_000_000)))
 }
 
-priv fn Claude.create_once(claude: Claude, body: str, deadline: Deadline) -> Message needs { http.Client, std.sys.Clock } fails { Error } {
-    // Without streaming nothing arrives until the answer is finished.
-    let req = claude.request("/v1/messages", body, claude.timeout_ms, deadline)?
-    let resp = try { http.Client.execute(req)? } catch { error => fail http_error(error) }
-    let answer = std.text.from_utf8_lossy(resp.bytes())
-    if !resp.is_ok() { fail .Api { failure: failure_of(resp.status, resp.headers, answer) } }
-    read_message(answer, header(resp.headers, "request-id"))?
+/// One request to the API, before it has a key and a deadline.
+priv struct Ask {
+    method: http.Method = .Get
+    /// With the query.
+    path: str
+    body: http.ClientBody = .Empty
+    content_type: str = ""
+    /// Next to `Claude.betas`.
+    betas: Vec<str> = []
+    /// The most an answer may hold.
+    max_bytes: u64 = 8_388_608
+    /// Whether sending it twice does no harm. Otherwise it is only tried again if the API was too busy to
+    /// take it.
+    repeatable: bool = true
 }
 
-/// The response of a stream that has begun.
-priv fn Claude.open_stream(claude: Claude, body: str, deadline: Deadline) -> http.OpenedResponse needs { http.Client, std.sys.Clock } fails { Error } {
+/// The body of a conversation, to `path`.
+priv fn message_call(claude: Claude, request: Request, path: str) -> Ask fails { Error } {
+    check(claude, request)?
+    Ask { method: .Post, path: path.clone(), body: .Json { data: request.to_json() }, betas: needed_betas(request) }
+}
+
+/// The answer to `ask`, as a value.
+priv fn fetch<T: std.Json>(claude: Claude, ask: Ask) -> T needs { http.Client, std.sys.Clock } fails { Error } {
+    let body = body_of(call(claude, ask, Deadline.none())?)
+    try { std.json.decode<T>(body)? } catch { std.json.Bad { .. } => fail .Garbled { why: "the answer doesn't have the shape it should" } }
+}
+
+/// Sends it, and again after an error that can pass. Succeeds only with a status that means success.
+priv fn call(claude: Claude, ask: Ask, deadline: Deadline) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Error } {
     let retries: u32 = 0
     loop {
-        match try claude.open_once(body, deadline) {
+        match try claude.call_once(ask, deadline) {
+            .Ok(resp) => return resp,
+            .Err(error) => {
+                if !ask.repeatable && !was_too_busy(error) { fail error }
+                claude.pause(error, retries, deadline)?
+            },
+        }
+        retries += 1
+    }
+}
+
+/// Whether nothing can have come of the request. After any other 5xx, or without an answer, nobody knows.
+priv fn was_too_busy(error: Error) -> bool {
+    error is .Api { failure } && failure.status is .Some(429 | 529)
+}
+
+priv fn Claude.call_once(claude: Claude, ask: Ask, deadline: Deadline) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Error } {
+    // Without streaming nothing arrives until the answer is finished.
+    let req = claude.request(ask, claude.timeout_ms, deadline)?.with_max_response_bytes(ask.max_bytes)
+    let resp = try { http.Client.execute(req)? } catch { error => fail http_error(error) }
+    if !resp.is_ok() { fail .Api { failure: failure_of(resp.status, resp.headers, body_of(resp)) } }
+    resp
+}
+
+priv fn body_of(resp: http.ClientResponse) -> str { std.text.from_utf8_lossy(resp.bytes()) }
+
+/// The response of a stream that has begun.
+priv fn open_stream(claude: Claude, ask: Ask, deadline: Deadline) -> http.OpenedResponse needs { http.Client, std.sys.Clock } fails { Error } {
+    let retries: u32 = 0
+    loop {
+        match try claude.open_once(ask, deadline) {
             .Ok(opened) => return move opened,
             .Err(error) => claude.pause(error, retries, deadline)?,
         }
@@ -111,9 +156,9 @@ priv fn Claude.open_stream(claude: Claude, body: str, deadline: Deadline) -> htt
     }
 }
 
-priv fn Claude.open_once(claude: Claude, body: str, deadline: Deadline) -> http.OpenedResponse needs { http.Client, std.sys.Clock } fails { Error } {
+priv fn Claude.open_once(claude: Claude, ask: Ask, deadline: Deadline) -> http.OpenedResponse needs { http.Client, std.sys.Clock } fails { Error } {
     // No limit on the whole: `timeout_ms` is for the start and for each pause, and pings come in between.
-    let req = claude.request("/v1/messages", body, 0, deadline)?.with_max_response_bytes(STREAM_MAX_BYTES)
+    let req = claude.request(ask, 0, deadline)?.with_max_response_bytes(ask.max_bytes)
     let opened = try { http.Client.open(req)? } catch { error => fail http_error(error) }
     if opened.is_ok() { return move opened }
     let (status, headers, handle) = opened.into_parts()
@@ -129,7 +174,7 @@ priv fn Claude.open_once(claude: Claude, body: str, deadline: Deadline) -> http.
 }
 
 /// `total_ms` is for the whole exchange, 0 for no limit.
-priv fn Claude.request(claude: Claude, path: str, body: str, total_ms: u64, deadline: Deadline) -> http.ClientRequest needs { std.sys.Clock } fails { Error } {
+priv fn Claude.request(claude: Claude, ask: Ask, total_ms: u64, deadline: Deadline) -> http.ClientRequest needs { std.sys.Clock } fails { Error } {
     if claude.key.expose().is_empty() { fail .Setup { why: "the API key is empty" } }
     let left = deadline.left_ms()
     if left == .Some(0) { fail .TimedOut }
@@ -140,13 +185,16 @@ priv fn Claude.request(claude: Claude, path: str, body: str, total_ms: u64, dead
     timeout.total_ms = capped(total_ms, left)
     let base = claude.base_url.strip_suffix("/") ?? claude.base_url
     try {
-        let req = http.ClientRequest.post("$base$path")
-            .with_json_body(body)
+        let req = http.ClientRequest.new(ask.method, "$base${ask.path}")
             .with_timeout(timeout)
             .with_header("x-api-key", claude.key.expose())?
             .with_header("anthropic-version", claude.api_version)?
             .with_header("User-Agent", "kvasir/0.1.0")?
-        if claude.betas.is_empty() { req } else { req.with_header("anthropic-beta", std.text.join(claude.betas, ","))? }
+        req.body = ask.body.clone()
+        if !ask.content_type.is_empty() { req = req.with_header("Content-Type", ask.content_type)? }
+        let betas = claude.betas.clone()
+        for beta in ask.betas { if !betas.contains(beta) { betas.push(beta.clone()) } }
+        if betas.is_empty() { req } else { req.with_header("anthropic-beta", std.text.join(betas, ","))? }
     } catch { _ => fail .Setup { why: "the API key or a header has a character that isn't allowed" } }
 }
 

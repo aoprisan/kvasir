@@ -118,7 +118,10 @@ priv fn Reader.take(mut reader: Reader, json: str) -> Event fails { Error, std.j
             return .Block { received }
         },
         "message_delta" => {
-            if from.field("delta")?.opt_str("stop_reason")? is .Some(reason) { reader.message.stop_reason = .Some(stop_reason(reason)) }
+            let delta = from.field("delta")?
+            if delta.opt_str("stop_reason")? is .Some(reason) { reader.message.stop_reason = .Some(stop_reason(reason)) }
+            if opt_raw(delta, "stop_details")? is .Some(details) { reader.message.stop_details = .Some(details) }
+            if container_id(delta)? is .Some(id) { reader.message.container = .Some(id) }
             if from.opt_field("usage")? is .Some(usage) { take_counts(mut reader.message.usage, usage)? }
         },
         "message_stop" => {

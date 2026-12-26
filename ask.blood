@@ -1,0 +1,46 @@
+/// Answers in a type of your own.
+namespace kvasir
+
+/// `value` is `.None` if Claude refused, was cut off, or for another reason gave nothing that fits:
+/// `message.stop_reason` says why. Add `message` with `Request.reply` to carry on.
+@derive(Eq, Show)
+pub struct Answer<T> { pub value: Option<T>, pub message: Message }
+
+/// Asks for an answer that fits `T`:
+///
+///     @derive(std.Json, kvasir.Schema)
+///     struct Review {
+///         /// 1 to 5
+///         stars: u32
+///         summary: str
+///     }
+///
+///     if claude.ask<Review>(request)?.value is .Some(review) { .. }
+///
+/// `T` is a struct, and its doc comments tell Claude what goes where. Citations can't be on.
+pub fn Claude.ask<T: std.Json + Schema>(claude: Claude, request: Request) -> Answer<T> needs { http.Client, std.sys.Clock } fails { Error } {
+    claude.ask_by<T>(request, Deadline.none())?
+}
+
+/// `ask` that is over by `deadline`.
+pub fn Claude.ask_by<T: std.Json + Schema>(claude: Claude, request: Request, deadline: Deadline) -> Answer<T> needs { http.Client, std.sys.Clock } fails { Error } {
+    let message = claude.create_by(request.typed<T>(), deadline)?
+    Answer { value: message.read<T>(), message }
+}
+
+/// The request with the schema of `T`, for `stream` or a batch. `Message.read` then reads the answer.
+pub fn Request.typed<T: Schema>(request: Request) -> Request {
+    let typed = request.clone()
+    typed.output_schema = schema_of<T>()
+    typed
+}
+
+/// Reads the last text of a finished answer as a `T`. With server tools there can be other texts before it.
+pub fn Message.read<T: std.Json>(message: Message) -> Option<T> {
+    // Whatever stopped it otherwise, the schema no longer holds.
+    if message.stop_reason != .Some(.EndTurn) { return .None }
+    let last: Option<str> = .None
+    for part in message.content { if part.block is .Text { text } { last = .Some(text.clone()) } }
+    let .Some(json) = last else { return .None }
+    try { .Some(std.json.decode<T>(json)?) } catch { std.json.Bad { .. } => .None }
+}
