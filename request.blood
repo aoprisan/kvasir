@@ -88,20 +88,50 @@ pub fn Request.user_parts(mut request: Request, move parts: Vec<Part>) { request
 /// Tool calls are left for `run_calls` only if Claude stopped for them. Any others can be cut off, so they get
 /// an error as their result at once, as does a call whose input didn't arrive whole. An answer that the API
 /// says to discard is left out, a refusal or one that doesn't fit its schema, and so is one with nothing in
-/// it, which the API would refuse.
+/// it, which the API would refuse. So are single blocks that it would refuse: what a model left behind when
+/// another one took over, and calls of server tools that will never have a result.
 pub fn Request.reply(mut request: Request, message: Message) {
-    if message.container is .Some(id) { request.container = .Some(id.clone()) }
     if message.stop_reason is .Some(.Refusal | .SchemaFailed) { return }
+    if message.container is .Some(id) { request.container = .Some(id.clone()) }
+    let kept = kept_of(message)
     let raw: Vec<str> = []
-    for part in message.content { if part.block != (Block.Text { text: "" }) { raw.push(part.raw.clone()) } }
+    for part in kept { raw.push(part.raw.clone()) }
     if raw.is_empty() { return }
     request.turns.push(.Assistant { raw })
     if message.stop_reason != .Some(.ToolUse) { return request.decline_calls() }
-    for part in message.content {
+    for part in kept {
         if part.block is .ToolUse { id, input, .. } && !is_object(input) {
             add_result(mut request, id, Output.error("not run: the input was cut off"))
         }
     }
+}
+
+/// The blocks that go back. Which ones, and why, is in ADR 0009.
+priv fn kept_of(message: Message) -> Vec<Received> {
+    // The last model begins behind the last `fallback`. What the ones before it began is over.
+    let takes_over: u64 = 0
+    let answered: Set<str> = Set.new()
+    for i in 0..message.content.len() {
+        if message.content[i].block is .Other { kind: "fallback" } { takes_over = i }
+        if text_in(message.content[i].raw, "tool_use_id") is .Some(id) { answered.insert(id.clone()) }
+    }
+    // After these two the API itself carries on with its tools.
+    let goes_on = message.stop_reason is .Some(.ToolUse | .PauseTurn)
+    let kept: Vec<Received> = []
+    for i in 0..message.content.len() {
+        let part = message.content[i]
+        let abandoned = i < takes_over
+        let fits = match part.block {
+            .Text { text } => !text.is_empty(),
+            .Thinking { .. } | .ToolUse { .. } => !abandoned,
+            .Other { kind: "redacted_thinking" | "connector_text" } => !abandoned,
+            .Other { kind: "server_tool_use" | "mcp_tool_use" } =>
+                (goes_on && !abandoned) || (text_in(part.raw, "id") is .Some(id) && answered.contains(id)),
+            .Other { .. } => true,
+        }
+        if fits { kept.push(part.clone()) }
+    }
+    kept
 }
 
 /// The part, marked for the cache.
@@ -183,8 +213,11 @@ priv fn Request.fell_back(request: Request) -> bool {
 }
 
 /// The `type` of a block. What isn't JSON has none, and is left to the API.
-priv fn kind_of(json: str) -> Option<str> {
-    try { std.json.Cursor.new(std.bytes.of_str(json)).opt_str("type")? } catch { std.json.Bad { .. } => .None }
+priv fn kind_of(json: str) -> Option<str> { text_in(json, "type") }
+
+/// A field of an object, if it is there and is text.
+priv fn text_in(json: str, name: str) -> Option<str> {
+    try { std.json.Cursor.new(std.bytes.of_str(json)).opt_str(name)? } catch { std.json.Bad { .. } => .None }
 }
 
 priv fn turn_json(turn: Turn) -> str {

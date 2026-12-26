@@ -299,3 +299,19 @@ test "the end of a stream says which stop sequence it was, and everything that w
     assert whole.stop_sequence == .Some("END")
     assert whole.usage_raw == r#"{"input_tokens":1,"service_tier":"batch"}"#
 }
+
+test "an answer that broke off while it was read as a whole isn't asked for again" {
+    let cases: Vec<(http.RequestError, u64)> = [
+        (.Timeout { phase: .Idle }, 1), (.BodyRead { detail: "reset" }, 1), (.Timeout { phase: .Header }, 2), (.Transport { detail: "reset" }, 2),
+    ]
+    for (kind, sent) in cases { assert play_stream([broken(kind), stream_of(events())], .None).sent == sent }
+}
+
+test "the message names the model that took over" {
+    let steps: Vec<str> = [
+        START, r#"{"type":"content_block_start","index":0,"content_block":{"type":"fallback","from":{"model":"a"},"to":{"model":"b"}}}"#,
+        r#"{"type":"content_block_stop","index":0}"#, STOP,
+    ]
+    let (message, _) = read([sse(steps)])?
+    assert message.model == "b"
+}
