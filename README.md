@@ -20,7 +20,7 @@ request.user("And for a smaller one?")
 - An answer goes back exactly as it came, so signed thinking and blocks newer than this package survive the round trip.
 - Images, documents, citations, caching, thinking, web search and code execution have types, and beta headers are added when they are needed. Anything else can still be sent: `request.extra.push(("metadata", r#"{"user_id":"u1"}"#))`.
 - Errors that can pass are retried: twice, after 0.5 s and 1 s, or when the server says. `claude.retry` changes that.
-- `claude.create_by(request, kvasir.Deadline.within(30_000))` is over in 30 seconds, with all its tries and waits.
+- `claude.create_by(request, kvasir.Deadline.within(std.time.seconds(30)))` is over in 30 seconds, with all its tries and waits.
 - `claude.stream(request) { event => .. }` shows the text while it is written, and then returns the same message as `create`. Provide `http.Client.Live` for it: `http.ClientFetch` waits for the whole answer.
 - `claude.run_tools(mut request) { call => .. }` runs the tools Claude calls until the answer is finished (below).
 - Your code only `needs { http.Client, std.sys.Clock }`, so `http.Client.Stub` and `std.sys.Clock.Test` test it without a key, a network or real waiting.

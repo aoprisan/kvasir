@@ -258,7 +258,7 @@ pub struct Upload {
 }
 
 /// Sends a file once, for `Source.File` in any number of requests. A large one can need a
-/// higher `claude.timeout_ms`. After an error that leaves open whether the file is there, it isn't tried again.
+/// higher `claude.timeout`. After an error that leaves open whether the file is there, it isn't tried again.
 pub fn Claude.upload_file(claude: Claude, file: Upload) -> File needs { http.Client, std.sys.Clock } fails { Error } {
     let boundary = boundary_for(file.bytes)
     fetch<File>(claude, Ask {
