@@ -23,6 +23,10 @@ pub struct Request {
     /// Tokens for a whole task with all its tool calls, at least 20,000. Claude sees it and paces itself, but
     /// only `max_tokens` is a limit.
     pub task_budget: Option<u64> = .None
+    /// Leaves out old results of tools when the conversation gets long. See also `Claude.compact`.
+    pub clear_tools: Option<ClearTools> = .None
+    /// `.None` leaves it to the model.
+    pub keep_thinking: Option<KeepThinking> = .None
     /// JSON Schema for the text of the answer. `Claude.ask` sets it.
     pub output_schema: str = ""
     pub stop_sequences: Vec<str> = []
@@ -179,6 +183,8 @@ priv fn fields_of(request: Request) -> Vec<(str, str)> {
     if request.thinking is .Some(thinking) { all.push(("thinking", thinking_json(thinking))) }
     let output = request.output_config()
     if !output.is_empty() { all.push(("output_config", output)) }
+    let context = context_json(request)
+    if !context.is_empty() { all.push(("context_management", context)) }
     if !request.stop_sequences.is_empty() { all.push(("stop_sequences", std.json.encode(request.stop_sequences))) }
     if request.fallbacks is .Some(fallbacks) { all.push(("fallbacks", fallbacks_json(fallbacks))) }
     if request.container is .Some(id) { all.push(("container", std.json.encode(id))) }
@@ -205,6 +211,8 @@ pub fn Request.to_stream_json(request: Request) -> str {
 priv fn needed_betas(request: Request) -> Vec<str> {
     let betas = request.betas.clone()
     if request.task_budget is .Some(_) { betas.push("task-budgets-2026-03-13") }
+    if request.clear_tools is .Some(_) || request.keep_thinking is .Some(_) { betas.push(CLEAR_BETA.clone()) }
+    for beta in summary_betas(request) { betas.push(beta.clone()) }
     if request.fallbacks is .Some(_) || request.has_answer_with("fallback") { betas.push("server-side-fallback-2026-07-01") }
     if !request.mcp_servers.is_empty() || request.has_answer_with("mcp_tool") { betas.push(MCP_BETA.clone()) }
     if request.thinking is .Some(.Adaptive { display: .Some(how) }) {

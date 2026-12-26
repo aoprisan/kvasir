@@ -25,6 +25,8 @@ pub enum StopReason {
     ContextFull
     /// The answer doesn't fit the schema it was given. Of no use, and `Request.reply` leaves it out.
     SchemaFailed
+    /// The API wrote a summary, and stopped there.
+    Compacted
     /// One that is newer than this package.
     Other { reason: str }
 }
@@ -62,6 +64,9 @@ pub struct Message {
     pub request_id: Option<str>
     /// More about the stop, as JSON: for a refusal its `category` and `explanation`.
     pub stop_details: Option<str> = .None
+    /// What the API left out of the conversation for this answer, as JSON: `applied_edits` with the number of
+    /// tokens. See `Request.clear_tools`.
+    pub context_edits: Option<str> = .None
     /// The id of the container in which code ran. `Request.reply` takes it over.
     pub container: Option<str> = .None
     /// Pieces of a stream that could not become part of `content`, as JSON or cut-off JSON: tool input that
@@ -152,6 +157,7 @@ priv fn message_at(from: std.json.Cursor, request_id: Option<str>) -> Message fa
         model: from.field("model")?.as_str()?,
         content, stop_reason: stop, usage, usage_raw, stop_sequence: from.opt_str("stop_sequence")?, request_id: request_id.clone(),
         stop_details: opt_raw(from, "stop_details")?, container: container_id(from)?,
+        context_edits: opt_raw(from, "context_management")?,
     }
 }
 
@@ -177,6 +183,7 @@ priv fn stop_reason(reason: str) -> StopReason {
         "pause_turn" => .PauseTurn,
         "refusal" => .Refusal,
         "model_context_window_exceeded" => .ContextFull,
+        "compaction" => .Compacted,
         "schema_enforcement_failed" => .SchemaFailed,
         _ => .Other { reason: reason.clone() },
     }

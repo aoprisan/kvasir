@@ -40,6 +40,8 @@ priv struct Growing {
     signature: str = ""
     citations: Vec<str> = []
     input: str = ""
+    /// Fields that a delta brought whole, as JSON.
+    fields: Vec<(str, str)> = []
 }
 
 pub fn Reader.new(request_id: Option<str>) -> Reader {
@@ -123,6 +125,7 @@ priv fn Reader.take(mut reader: Reader, json: str) -> Event fails { Error, std.j
             if delta.opt_str("stop_sequence")? is .Some(text) { reader.message.stop_sequence = .Some(text) }
             if opt_raw(delta, "stop_details")? is .Some(details) { reader.message.stop_details = .Some(details) }
             if container_id(delta)? is .Some(id) { reader.message.container = .Some(id) }
+            if opt_raw(from, "context_management")? is .Some(edits) { reader.message.context_edits = .Some(edits) }
             if from.opt_field("usage")? is .Some(usage) {
                 take_counts(mut reader.message.usage, usage)?
                 reader.message.usage_raw = merged(reader.message.usage_raw, usage)?
@@ -177,6 +180,14 @@ priv fn Reader.grow(mut reader: Reader, index: u64, delta: std.json.Cursor, json
         },
         "citations_delta" => reader.open[at].citations.push(raw_json(delta.field("citation")?)?),
         "input_json_delta" => reader.open[at].input.push(delta.field("partial_json")?.as_str()?),
+        // A summary comes in one piece, with every field of the block that isn't there from the start.
+        "compaction_delta" => {
+            let left = delta
+            while left.next_field()? is .Some(field) {
+                let name = std.text.from_utf8_lossy(field.key_raw)
+                if name != "type" { reader.open[at].fields.push((name, raw_json(field.value)?)) }
+            }
+        },
         // Nobody knows where it belongs, so the message says that something is missing.
         _ => reader.message.dropped.push(json.clone()),
     }
@@ -195,7 +206,7 @@ priv fn find_open(open: Vec<Growing>, index: u64) -> u64 fails { Error } {
 /// The JSON of the start stays as it is, but for the fields that got deltas.
 priv fn finished(block: Growing) -> (Received, Option<str>) fails { std.json.Bad } {
     let start = std.json.Cursor.new(std.bytes.of_str(block.start))
-    let changes: Vec<(str, str)> = []
+    let changes = block.fields.clone()
     for (name, more) in [("text", block.text.clone()), ("thinking", block.thinking.clone()), ("signature", block.signature.clone())] {
         if !more.is_empty() { changes.push((name.clone(), std.json.encode("${start.str_or(name, "")?}$more"))) }
     }

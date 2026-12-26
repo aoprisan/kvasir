@@ -1,0 +1,187 @@
+namespace kvasir
+
+priv const SUMMARY: str = r#"{"type":"compaction","content":"They talk about \"tea\".","signature":"s=","encrypted_content":null}"#
+
+/// A stream that ends as an answer to `compaction` does.
+priv fn summary_stream(block: str, stop: str) -> Step {
+    let events: Vec<str> = [START]
+    if !block.is_empty() {
+        events.push("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":$block}")
+        events.push(r#"{"type":"content_block_stop","index":0}"#)
+    }
+    events.push("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$stop\"},\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"cache_read_input_tokens\":0,\"iterations\":[{\"type\":\"compaction\",\"input_tokens\":144,\"output_tokens\":276}]}}")
+    events.push(STOP.clone())
+    stream_of(events)
+}
+
+/// An answer with one tool call, after which the conversation has `tokens` tokens.
+priv fn calls_at(tokens: u64) -> Step {
+    let body = "{\"id\":\"m\",\"model\":\"m\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"a\",\"input\":{}}],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":${tokens - 5},\"output_tokens\":5}}"
+    Step { reply: .Ok { status: 200, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) } }
+}
+
+priv fn body_sent(i: u64) -> str needs { http.ClientStubCtrl } {
+    match http.ClientStubCtrl.requests()[i].body { .Json { data } => data.clone(), _ => "" }
+}
+
+priv fn betas_of(i: u64) -> str needs { http.ClientStubCtrl } {
+    match http.ClientStubCtrl.requests()[i].headers.get("anthropic-beta") { .Some(value) => value.clone(), .None => "" }
+}
+
+test "a summary takes the place of the conversation, byte for byte" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([summary_stream(SUMMARY, "compaction"), answer("end_turn", TEXT)]) } {
+        let request = greeting()
+        request.system = "Be brief"
+        request.turns.push(.Assistant { raw: [TEXT] })
+        let claude = Claude.new("k")
+        let message = claude.compact(mut request, "")?
+        assert message.summary() == .Some("They talk about \"tea\".")
+        assert message.compaction_usage() == Usage { input_tokens: 144, output_tokens: 276 }
+        assert request.turns == [Turn.Assistant { raw: [SUMMARY] }]
+        assert body_sent(0).contains(r#""compaction":{"type":"summarize"},"stream":true}"#) && body_sent(0).contains("\"max_tokens\":16000,\"system\":\"Be brief\"")
+        assert betas_of(0) == "compact-2026-09-04"
+        // What follows needs the header as well, but asks for no summary.
+        request.user("And milk?")
+        let _ = claude.create(request)?
+        assert body_sent(1).contains("\"messages\":[{\"role\":\"assistant\",\"content\":[$SUMMARY]},{\"role\":\"user\"") && !body_sent(1).contains("summarize")
+        assert betas_of(1) == "compact-2026-09-04"
+    }
+}
+
+test "a request for a summary leaves out what the API refuses with it, and nothing else" {
+    let request = greeting()
+    request.max_tokens = 20_000
+    request.stop_sequences = ["x"]
+    request.output_schema = "{}"
+    request.tool_choice = .Some(.Any)
+    request.clear_tools = .Some(ClearTools {})
+    request.keep_thinking = .Some(.All)
+    request.thinking = .Some(.Adaptive { display: .None })
+    request.effort = .Some(.Low)
+    request.tools = tools_of<Skill>()
+    request.extra = [("metadata", "{}"), ("context_management", "{}")]
+    let ask = summary_request(request, "Keep \"names\".")
+    let names: Vec<str> = []
+    for (name, _) in fields_of(ask) { names.push(name.clone()) }
+    assert names == ["model", "max_tokens", "messages", "tools", "thinking", "output_config", "metadata", "compaction"]
+    assert ask.max_tokens == 20_000
+    assert ask.to_json().ends_with(r#""output_config":{"effort":"low"},"metadata":{},"compaction":{"type":"summarize","instructions":"Keep \"names\"."}}"#)
+    request.effort = .Some(.Max)
+    request.tool_choice = .Some(.Auto { one_at_a_time: true })
+    let more = summary_request(request, " ")
+    assert more.max_tokens == 64_000 && more.tool_choice == request.tool_choice && more.to_json().ends_with(r#""compaction":{"type":"summarize"}}"#)
+}
+
+test "without a summary the conversation stays as it is" {
+    let empty = r#"{"type":"compaction","content":null}"#
+    for (block, stop) in [("", "max_tokens"), ("", "refusal"), ("", "end_turn"), (empty, "compaction"), (SUMMARY, "refusal")] {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([summary_stream(block, stop)]) } {
+            let request = greeting()
+            let _ = Claude.new("k").compact(mut request, "")?
+            assert request == greeting()
+        }
+    }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([]) } {
+        let request = greeting()
+        request.turns.push(.Assistant { raw: calling(1) })
+        assert (try Claude.new("k").compact(mut request, "")) is .Err(.Setup { .. })
+        request.turns = []
+        assert (try Claude.new("k").compact(mut request, "")) is .Err(.Setup { .. })
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "the loop makes room when the conversation is too long, and goes on" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([calls_at(1_000), calls_at(1_001), summary_stream(SUMMARY, "compaction"), answer("end_turn", TEXT)]) } {
+        let request = greeting()
+        let ran: u32 = 0
+        let run = Claude.new("k").run_tools_by(mut request, Limits { compact_above: .Some(1_000) }) { _ =>
+            ran += 1
+            Output.text("ok")
+        }?
+        assert ran == 2 && run.is_finished() && run.requests == 3
+        assert request.turns == [Turn.Assistant { raw: [SUMMARY] }, Turn.Assistant { raw: [TEXT] }]
+        // The results are part of what was summarized.
+        assert body_sent(2).contains("summarize") && std.text.count(body_sent(2), "\"tool_result\"") == 2
+        assert run.usage == Usage { input_tokens: 995 + 996 + 144 + 10, output_tokens: 5 + 5 + 276 + 5, cache_read_input_tokens: .Some(2) }
+    }
+}
+
+test "the loop doesn't pay for summaries that are of no use" {
+    let limits = Limits { compact_above: .Some(10) }
+    // None came, or it was still too long with one.
+    for first in [summary_stream("", "max_tokens"), summary_stream(SUMMARY, "compaction")] {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([calls_at(50), first.clone(), calls_at(50), calls_at(50), answer("end_turn", TEXT)]) } {
+            let request = greeting()
+            let run = Claude.new("k").run_tools_by(mut request, limits) { _ => Output.text("ok") }?
+            assert run.is_finished() && run.requests == 4 && http.ClientStubCtrl.request_count() == 5
+        }
+    }
+    // Not if it is the end anyway, or if a server tool is still at work.
+    let searching = r#"{"type":"server_tool_use","id":"s","name":"web_search","input":{}},{"type":"tool_use","id":"t","name":"a","input":{}}"#
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, std.tasks.PoolTasks, Script([answer("tool_use", searching), answer("pause_turn", TEXT), answer("end_turn", TEXT)]) } {
+        let request = greeting()
+        assert Claude.new("k").run_tools_at_once(mut request, limits, 2) { _ => Output.text("ok") }?.is_finished()
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "the loop with calls at once makes room, too" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, std.tasks.PoolTasks, Script([calls_at(50), summary_stream(SUMMARY, "compaction"), answer("end_turn", TEXT)]) } {
+        let request = greeting()
+        let _ = Claude.new("k").run_tools_at_once(mut request, Limits { compact_above: .Some(10) }, 2) { _ => Output.text("ok") }?
+        assert request.turns.len() == 2
+    }
+}
+
+test "the size of a conversation is that of the last time the model was asked" {
+    let sized: Vec<(str, u64, u64)> = [
+        (r#"{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":1000}"#, 1115, 0),
+        (r#"{"input_tokens":30,"output_tokens":7,"iterations":[{"type":"compaction","input_tokens":900,"output_tokens":80},{"type":"message","input_tokens":10,"output_tokens":3},{"type":"message","input_tokens":20,"output_tokens":4,"cache_read_input_tokens":6,"new":1},{"type":"advisor_message","input_tokens":500,"output_tokens":5}]}"#, 30, 980),
+        (r#"{"input_tokens":1,"output_tokens":2,"iterations":null}"#, 3, 0),
+        (r#"{"input_tokens":1,"output_tokens":2,"iterations":[{"input_tokens":"?"}]}"#, 3, 0),
+        ("{}", 0, 0),
+        (r#"{"input_tokens":18446744073709551615,"output_tokens":2}"#, std.u64.MAX, 0),
+    ]
+    for (usage, tokens, summaries) in sized {
+        let message = read_message("{\"id\":\"m\",\"model\":\"m\",\"content\":[],\"usage\":$usage}", .None)?
+        assert message.context_tokens() == tokens
+        assert message.compaction_usage().input_tokens + message.compaction_usage().output_tokens == summaries
+    }
+}
+
+test "a summary that the API makes by itself arrives whole in a stream, and gets its own header" {
+    let events: Vec<str> = [
+        START,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":null}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"All \"of\" it","encrypted_content":"e"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1},"context_management":{"applied_edits":[]}}"#,
+        STOP,
+    ]
+    let (message, _) = read([sse(events)])?
+    assert message.content[0].raw == r#"{"type":"compaction","content":"All \"of\" it","encrypted_content":"e"}"#
+    assert message.summary() == .Some("All \"of\" it") && message.dropped.is_empty()
+    assert message.context_edits == .Some(r#"{"applied_edits":[]}"#)
+    let request = greeting()
+    request.reply(message)
+    assert needed_betas(request) == ["compact-2026-01-12"]
+}
+
+test "old results and thinking can be left out" {
+    let request = greeting()
+    request.clear_tools = .Some(ClearTools {})
+    assert context_json(request) == r#"{"edits":[{"type":"clear_tool_uses_20250919","trigger":{"type":"input_tokens","value":100000},"keep":{"type":"tool_uses","value":3}}]}"#
+    request.clear_tools = .Some(ClearTools { above: 30_000, keep: 5, at_least: .Some(5_000), except: ["memory"], inputs: true })
+    request.keep_thinking = .Some(.Turns { count: 2 })
+    assert request.to_json().contains(r#""context_management":{"edits":[{"type":"clear_thinking_20251015","keep":{"type":"thinking_turns","value":2}},{"type":"clear_tool_uses_20250919","trigger":{"type":"input_tokens","value":30000},"keep":{"type":"tool_uses","value":5},"clear_at_least":{"type":"input_tokens","value":5000},"exclude_tools":["memory"],"clear_tool_inputs":true}]}"#)
+    assert needed_betas(request) == ["context-management-2025-06-27"]
+    assert verdict(Claude.new("k"), request) == ""
+    request.keep_thinking = .Some(.Turns { count: 0 })
+    assert verdict(Claude.new("k"), request).contains("at least one turn")
+    request.clear_tools = .None
+    request.keep_thinking = .Some(.All)
+    assert context_json(request) == r#"{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]}"#
+    let whole = read_message(r#"{"id":"m","model":"m","content":[],"usage":{},"context_management":{"applied_edits":[{"cleared_input_tokens":7}]}}"#, .None)?
+    assert whole.context_edits == .Some(r#"{"applied_edits":[{"cleared_input_tokens":7}]}"#)
+}

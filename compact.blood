@@ -1,0 +1,191 @@
+/// Keeping a long conversation small: a summary in place of the old turns, and old results left out.
+namespace kvasir
+
+/// Which results of tools the API leaves out before Claude reads the conversation, oldest first. The request
+/// keeps them all. In beta.
+///
+/// Each time something is left out, the prompt cache is lost from there on. `at_least` makes it worth that.
+@derive(Eq, Show)
+pub struct ClearTools {
+    /// Starts when the prompt has more tokens than this.
+    pub above: u64 = 100_000
+    /// How many of the newest calls keep their results.
+    pub keep: u64 = 3
+    /// Leaves nothing out if it would be fewer tokens than this.
+    pub at_least: Option<u64> = .None
+    /// Tools whose results always stay.
+    pub except: Vec<str> = []
+    /// Leaves out what Claude gave the tools, too.
+    pub inputs: bool = false
+}
+
+/// How much of its earlier thinking Claude sees again. Every model has a default of its own.
+@derive(Copy, Eq, Show)
+pub enum KeepThinking {
+    /// Best for the prompt cache.
+    All
+    /// Of the last turns only, at least 1, counting the one in progress.
+    Turns { count: u64 }
+}
+
+/// Has Claude write a summary of the conversation, and puts it in place of all turns:
+///
+///     if message.context_tokens() > 150_000 { let _ = claude.compact(mut request, "")? }
+///
+/// Without a summary, `message.summary()` is `.None`, `message.stop_reason` says why, and the request is as it
+/// was. It costs as much as any other answer to the whole conversation: see `message.compaction_usage()`.
+///
+/// Everything in the turns is gone afterwards but for what the summary says, also images, documents and
+/// `Turn.System`. So do this before the conversation fills the model's context window, and after every call
+/// has its result. `instructions` replace the API's own prompt for the summary, unless they are empty. A
+/// summary can hold what `system` tells Claude to keep to itself. In beta, and not on every model.
+pub fn Claude.compact(claude: Claude, mut request: Request, instructions: str) -> Message needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    claude.compact_by(mut request, instructions, Deadline.none())?
+}
+
+/// `compact` that is over by `deadline`.
+pub fn Claude.compact_by(claude: Claude, mut request: Request, instructions: str, deadline: Deadline) -> Message needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    if request.turns.is_empty() { fail refused("there is nothing to summarize") }
+    if !request.calls().is_empty() { fail refused("a tool call has no result yet: use `run_calls` or `decline_calls` first") }
+    // As a stream, since a long summary can take more than the ten minutes that the API allows without one.
+    let message = claude.stream_by(summary_request(request, instructions), deadline) { _ => () }?
+    if message.stop_reason != .Some(.Compacted) { return message }
+    for part in message.content {
+        if summary_in(part) is .Some(_) { request.turns = [.Assistant { raw: [part.raw.clone()] }] }
+    }
+    message
+}
+
+/// The same conversation, without what the API refuses next to `compaction`. The rest has to stay, or the
+/// prompt cache is lost.
+priv fn summary_request(request: Request, instructions: str) -> Request {
+    let ask = request.clone()
+    let room: u64 = if request.effort is .Some(.Xhigh | .Max) { 64_000 } else { 16_000 }
+    ask.max_tokens = std.num.max(request.max_tokens, room)
+    ask.clear_tools = .None
+    ask.keep_thinking = .None
+    ask.stop_sequences = []
+    ask.output_schema = ""
+    if ask.tool_choice is .Some(.Any | .Tool { .. }) { ask.tool_choice = .None }
+    ask.extra = ask.extra.filter { field => !(field.0 is "context_management" | "stop_sequences" | "tool_choice" | "compaction") }
+    let how = if instructions.trim().is_empty() { "" } else { ",\"instructions\":${std.json.encode(instructions)}" }
+    ask.extra.push(("compaction", "{\"type\":\"summarize\"$how}"))
+    ask.betas.push(COMPACT_BETA.clone())
+    ask
+}
+
+/// For a summary that was asked for, which is signed.
+priv const COMPACT_BETA: str = "compact-2026-09-04"
+/// For one that the API makes by itself at a number of tokens. It is reached through `extra`.
+priv const COMPACT_AT_BETA: str = "compact-2026-01-12"
+priv const CLEAR_BETA: str = "context-management-2025-06-27"
+
+/// The beta headers for summaries in the conversation, which every request with one needs.
+priv fn summary_betas(request: Request) -> Vec<str> {
+    let betas: Vec<str> = []
+    for turn in request.turns {
+        let .Assistant { raw } = turn else { continue }
+        for json in raw {
+            if kind_of(json) != .Some("compaction") { continue }
+            let beta = if text_in(json, "signature") is .Some(_) { COMPACT_BETA } else { COMPACT_AT_BETA }
+            if !betas.contains(beta) { betas.push(beta.clone()) }
+        }
+    }
+    betas
+}
+
+/// The summary that Claude wrote, if there is one. Not for the eyes of your users: see `Claude.compact`.
+pub fn Message.summary(message: Message) -> Option<str> {
+    for part in message.content { if summary_in(part) is .Some(text) { return .Some(text.clone()) } }
+    .None
+}
+
+priv fn summary_in(part: Received) -> Option<str> {
+    if part.block is .Other { kind: "compaction" } { text_in(part.raw, "content") } else { .None }
+}
+
+/// How many tokens the conversation has with this answer, so about how many the next request starts with.
+pub fn Message.context_tokens(message: Message) -> u64 {
+    // If the API asked the model more than once, `usage` adds up requests that each had the whole conversation.
+    let last = message.usage
+    for one in iterations(message) { if !(one.kind is "compaction" | "advisor_message") { last = one.usage() } }
+    let read = std.u64.saturating_add(last.cache_read_input_tokens ?? 0, last.cache_creation_input_tokens ?? 0)
+    std.u64.saturating_add(std.u64.saturating_add(last.input_tokens, last.output_tokens), read)
+}
+
+/// What summaries cost during this answer. It is paid next to `message.usage`, which doesn't have it.
+pub fn Message.compaction_usage(message: Message) -> Usage {
+    let all = Usage {}
+    for one in iterations(message) { if one.kind == "compaction" { add_usage(mut all, one.usage()) } }
+    all
+}
+
+@derive(std.Json)
+priv struct Iterations { iterations: Option<Vec<Iteration>> = .None }
+
+/// One time that a model was asked during a request.
+@derive(std.Json)
+priv struct Iteration {
+    @std.Json(rename: "type") kind: str = ""
+    input_tokens: u64 = 0
+    output_tokens: u64 = 0
+    cache_creation_input_tokens: Option<u64> = .None
+    cache_read_input_tokens: Option<u64> = .None
+}
+
+priv fn Iteration.usage(one: Iteration) -> Usage {
+    Usage {
+        input_tokens: one.input_tokens, output_tokens: one.output_tokens,
+        cache_creation_input_tokens: one.cache_creation_input_tokens, cache_read_input_tokens: one.cache_read_input_tokens,
+    }
+}
+
+/// Empty if there are none, or if they don't look as they should: an answer is not lost over its bill.
+priv fn iterations(message: Message) -> Vec<Iteration> {
+    let read = try { std.json.decode<Iterations>(message.usage_raw)? } catch { std.json.Bad { .. } => Iterations {} }
+    read.iterations ?? []
+}
+
+/// Between two answers of a tool loop: summarizes the conversation if `message` made it too long.
+priv fn make_room(claude: Claude, mut request: Request, message: Message, limits: Limits, mut tally: Tally) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let is_new = tally.is_new_summary
+    tally.is_new_summary = false
+    let .Some(most) = limits.compact_above else { return }
+    if tally.no_summaries || message.context_tokens() <= most { return }
+    // With a paused turn or a server tool still at work, the API goes on by itself.
+    if message.stop_reason != .Some(.ToolUse) || waits_for_server(message) { return }
+    // The summary, the tools and `system` are too long already. Another summary each time would only cost.
+    if is_new {
+        tally.no_summaries = true
+        return
+    }
+    let answer = claude.compact_by(mut request, "", limits.deadline)?
+    add_usage(mut tally.usage, answer.compaction_usage())
+    tally.is_new_summary = answer.summary() is .Some(_)
+    tally.no_summaries = !tally.is_new_summary
+}
+
+/// Whether it has a call of a server tool without a result.
+priv fn waits_for_server(message: Message) -> bool {
+    let over = message.clone()
+    over.stop_reason = .Some(.EndTurn)
+    kept_of(over).len() < kept_of(message).len()
+}
+
+/// The field `context_management`, or empty.
+priv fn context_json(request: Request) -> str {
+    let edits: Vec<str> = []
+    // The API wants this one first.
+    if request.keep_thinking is .Some(keep) {
+        let what = match keep { .All => "\"all\"", .Turns { count } => "{\"type\":\"thinking_turns\",\"value\":$count}" }
+        edits.push("{\"type\":\"clear_thinking_20251015\",\"keep\":$what}")
+    }
+    if request.clear_tools is .Some(clear) {
+        let out = "{\"type\":\"clear_tool_uses_20250919\",\"trigger\":{\"type\":\"input_tokens\",\"value\":${clear.above}},\"keep\":{\"type\":\"tool_uses\",\"value\":${clear.keep}}"
+        if clear.at_least is .Some(n) { out.push(",\"clear_at_least\":{\"type\":\"input_tokens\",\"value\":$n}") }
+        if !clear.except.is_empty() { out.push(",\"exclude_tools\":${std.json.encode(clear.except)}") }
+        if clear.inputs { out.push(",\"clear_tool_inputs\":true") }
+        edits.push("$out}")
+    }
+    if edits.is_empty() { "" } else { "{\"edits\":[${std.text.join(edits, ",")}]}" }
+}

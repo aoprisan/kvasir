@@ -55,6 +55,14 @@ This is in beta at Anthropic. What such a server returns is read by Claude and c
 
 `claude.run_tools_at_once(mut request, kvasir.Limits {}, 4) { call => .. }` runs up to 4 calls of one answer at the same time. It is for tools that mostly wait and don't depend on each other, and needs `std.tasks.PoolTasks`.
 
+A long conversation costs more with every answer, and at some point it is full. Claude can replace it with a summary, in a tool loop by itself:
+
+```blood
+let run = claude.run_tools_by(mut request, kvasir.Limits { compact_above: .Some(150_000) }) { call => .. }?
+```
+
+`claude.compact(mut request, "")` does it at once, for example when `message.context_tokens()` gets large in a chat. Only what the summary says is left then: images, documents and `Turn.System` are gone. `request.clear_tools = .Some(kvasir.ClearTools {})` is the cheaper way for loops with large results: the API leaves out the oldest ones. Both are in beta.
+
 Claude can keep notes from one conversation to the next. They are in one value, so no path it makes up can reach a real file:
 
 ```blood
