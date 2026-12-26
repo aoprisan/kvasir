@@ -82,5 +82,7 @@ A client for the Claude API in Blood: the Messages API first, then the endpoints
 - A `std.json.Cursor` can't be replaced by its own child in a loop ("LenderKilled"): walk down by recursion.
 - A list literal bound with `let` is an array, not a `Vec`: `let steps: Vec<Step> = [...]`.
 - `std.Redacted` has no `Eq`, so a struct with one can't derive it. `Token` in `mcp.blood` wraps it.
+- A closure that calls a closure parameter can't go to `std.tasks` ("parallel callbacks can only read captures"), so `for_n_bounded(n, 4) { i => handler(calls[i]) }` is refused in a function that gets `handler`. `fork { handler(..) }` works, and so does passing `handler` itself to `par_map`.
+- An open `fails E` of a closure parameter can only be passed on with `?`, never caught. That is why a handler of `run_tools_at_once` can't fail.
 - `blood lint` without names also reports on the `http` package. `just lint` names our files.
 

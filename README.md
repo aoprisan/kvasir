@@ -53,6 +53,8 @@ request.mcp_servers.push(kvasir.McpServer {
 
 This is in beta at Anthropic. What such a server returns is read by Claude and can try to steer it, so use servers you trust.
 
+`claude.run_tools_at_once(mut request, kvasir.Limits {}, 4) { call => .. }` runs up to 4 calls of one answer at the same time. It is for tools that mostly wait and don't depend on each other, and needs `std.tasks.PoolTasks`.
+
 Claude can keep notes from one conversation to the next. They are in one value, so no path it makes up can reach a real file:
 
 ```blood

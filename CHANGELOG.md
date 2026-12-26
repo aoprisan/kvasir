@@ -5,6 +5,7 @@
 - Remote MCP servers: `Request.mcp_servers`, `Message.mcp_tools`.
 - Tools that Claude searches for: `Request.defer_tools`, `Tool.deferred`, `ServerTool.ToolSearch`, `Part.ToolReference`.
 - The memory tool: `Memory`, `ServerTool.Memory`, and `examples/notes.blood`.
+- Calls at the same time: `Claude.run_tools_at_once`, `Request.run_calls_at_once`.
 
 ## 0.1.0, 2026-12-26
 

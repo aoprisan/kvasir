@@ -1,0 +1,73 @@
+namespace kvasir
+
+priv fn calling(count: u64) -> Vec<str> {
+    let calls: Vec<str> = []
+    for i in 0..count { calls.push("{\"type\":\"tool_use\",\"id\":\"t$i\",\"name\":\"n$i\",\"input\":{}}") }
+    calls
+}
+
+/// How many handlers ran at the same time, at most.
+priv fn most_at_once(calls: u64, at_once: u64) -> u32 needs { std.tasks.Tasks } {
+    let request = greeting()
+    request.turns.push(.Assistant { raw: calling(calls) })
+    let now: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+    let most: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+    request.run_calls_at_once(at_once) { call =>
+        let count = now.fetch_add(1, .SeqCst) + 1
+        let seen = most.load(.SeqCst)
+        while count > seen {
+            let (old, _) = most.compare_exchange(seen, count, .SeqCst, .SeqCst)
+            seen = old
+        }
+        // Waits for the others, up to 5 seconds, and then a little for one too many.
+        let wanted = std.num.min(calls, std.num.max(at_once, 1))
+        for _ in 0..1_000 { if most.load(.SeqCst).to_u64() < wanted { let _ = try std.tasks.sleep(std.time.millis(5)) } }
+        let _ = try std.tasks.sleep(std.time.millis(20))
+        let _ = now.fetch_sub(1, .SeqCst)
+        Output.text(call.name)
+    }
+    most.load(.SeqCst)
+}
+
+test "slow calls run at the same time, up to the limit" {
+    provide { std.tasks.PoolTasks } {
+        assert most_at_once(6, 3) == 3
+        assert most_at_once(3, 1) == 1
+        assert most_at_once(3, 0) == 1
+    }
+}
+
+test "results are in the order of the calls, whichever is done first" {
+    provide { std.tasks.PoolTasks } {
+        let request = greeting()
+        request.turns.push(.Assistant { raw: calling(3) })
+        request.turns.push(.User { parts: [result("t1", "old", false), .Text { text: "And?" }] })
+        let same = request.clone()
+        let prefix = "ran "
+        request.run_calls_at_once(8) { call =>
+            if call.name == "n0" { let _ = try std.tasks.sleep(std.time.millis(30)) }
+            if call.name == "n2" { Output.error("broken") } else { Output.text("$prefix${call.name}") }
+        }
+        assert request.turns[2] == .User { parts: [result("t1", "old", false), result("t0", "ran n0", false), result("t2", "broken", true), .Text { text: "And?" }] }
+        // Nothing is left to run.
+        request.run_calls_at_once(8) { _ => Output.error("again") }
+        assert request.calls().is_empty() && request.turns.len() == same.turns.len()
+    }
+}
+
+test "the loop with calls at once ends as the other one does" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, Dice0 } {
+        for max in [20u32, 1u32] {
+            let (one, other) = (greeting(), greeting())
+            let limits = Limits { max_requests: max }
+            let first = provide { http.Client.Stub(.empty()), Script([answer("tool_use", TWO_CALLS), answer("end_turn", TEXT)]) } {
+                Claude.new("k").run_tools_by(mut one, limits) { call => Output.text(call.name) }?
+            }
+            let second = provide { http.Client.Stub(.empty()), Script([answer("tool_use", TWO_CALLS), answer("end_turn", TEXT)]) } {
+                Claude.new("k").run_tools_at_once(mut other, limits, 4) { call => Output.text(call.name) }?
+            }
+            assert first == second && one == other
+            assert second.is_finished() == (max == 20)
+        }
+    }
+}
