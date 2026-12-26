@@ -1,0 +1,338 @@
+/// The memory tool: files that Claude keeps between conversations. Pure, and never the file system.
+namespace kvasir
+
+/// What Claude remembers. Add `ServerTool.Memory` to the request, and hand its calls to `Memory.run`:
+///
+///     let run = claude.run_tools(mut request) { call => memory.run(call) }?
+///
+/// Then keep `memory.to_json()` somewhere, and read it again with `Memory.from_json` for the next
+/// conversation. Its paths are only names: no path that Claude makes up can reach a real file.
+///
+/// Keep one memory for each user. What gets into it comes from their conversations, and Claude reads it as
+/// its own notes in the next one, also what a web page or a document talked it into writing down.
+@derive(Eq, Show)
+pub struct Memory {
+    /// Sorted by path. A directory is there as long as a file is in it.
+    priv files: Vec<MemoryFile>
+    /// The most a file can hold. More is refused, and Claude is told why.
+    pub max_file_bytes: u64 = 100_000
+    pub max_files: u64 = 200
+}
+
+/// `path` begins with "/memories/".
+@derive(Eq, Show)
+pub struct MemoryFile { pub path: str, pub text: str }
+
+pub fn Memory.new() -> Memory { Memory { files: [] } }
+
+/// Everything in it, sorted by path.
+pub fn Memory.files(memory: Memory) -> Vec<MemoryFile> { memory.files.clone() }
+
+/// A JSON object: the path of each file, and its text. The limits aren't in it.
+pub fn Memory.to_json(memory: Memory) -> str {
+    let all: Vec<str> = []
+    for file in memory.files { all.push("${std.json.encode(file.path)}:${std.json.encode(file.text)}") }
+    "{${std.text.join(all, ",")}}"
+}
+
+/// Reads what `to_json` wrote. Fails with `Setup` for anything else.
+pub fn Memory.from_json(json: str) -> Memory fails { Error } {
+    let memory = Memory.new()
+    try {
+        let all = std.json.Cursor.new(std.bytes.of_str(json))
+        if all.kind()? != .Object || all.raw()?.len != json.trim().len() { fail refused("this is not a memory") }
+        while all.next_field()? is .Some(field) {
+            let path = std.json.decode<str>("\"${std.text.from_utf8_lossy(field.key_raw)}\"")?
+            if clean(path) is .Some(same) && same == path && path != ROOT && memory.blocked(path).is_empty() {
+                memory.files.push(MemoryFile { path, text: field.value.as_str()? })
+            } else { fail refused("the memory has a path that can't be there") }
+        }
+    } catch {
+        std.json.Bad { .. } => fail refused("this is not a memory"),
+        _ => ?,
+    }
+    sort_files(mut memory)
+    memory
+}
+
+/// Does what Claude asks for. Anything that can't be done becomes an error that Claude can read, and changes
+/// nothing.
+pub fn Memory.run(mut memory: Memory, call: Call) -> Output {
+    if call.name != "memory" { return Output.error("there is no tool with this name") }
+    let order = try { std.json.decode<Order>(call.input)? } catch { bad => return Output.error("the input doesn't fit: ${bad.format()}") }
+    match try memory.obey(order) {
+        .Ok(text) => Output.text(text),
+        .Err(no) => Output.error(no.why),
+    }
+}
+
+/// The input of every command in one.
+@derive(std.Json)
+priv struct Order {
+    command: str
+    path: Option<str>
+    view_range: Option<Vec<i64>>
+    file_text: Option<str>
+    old_str: Option<str>
+    new_str: Option<str>
+    insert_line: Option<i64>
+    insert_text: Option<str>
+    old_path: Option<str>
+    new_path: Option<str>
+}
+
+/// Why it can't be done, for Claude. The words are those of the API's documentation where it has some.
+priv struct No { why: str }
+
+priv const ROOT: str = "/memories"
+/// As the tool's description tells Claude. Longer files are read in parts, with `view_range`.
+priv const VIEW_MAX_BYTES: u64 = 16_000
+
+priv fn Memory.obey(mut memory: Memory, order: Order) -> str fails { No } {
+    match order.command {
+        "view" => memory.view(path_of(order.path, "path")?, order.view_range)?,
+        "create" => {
+            let path = path_of(order.path, "path")?
+            let text = needed(order.file_text, "file_text")?
+            if memory.has(path) { fail No { why: "Error: File $path already exists" } }
+            memory.room_for(path)?
+            if memory.files.len() >= memory.max_files { fail No { why: "Error: there are already ${memory.max_files} files, delete one first" } }
+            memory.fits(text)?
+            memory.files.push(MemoryFile { path: path.clone(), text })
+            sort_files(mut memory)
+            "File created successfully at: $path"
+        },
+        "str_replace" => {
+            let path = path_of(order.path, "path")?
+            memory.replace(path, needed(order.old_str, "old_str")?, order.new_str ?? "")?
+        },
+        "insert" => {
+            let path = path_of(order.path, "path")?
+            let .Some(line) = order.insert_line else { fail No { why: "Error: `insert_line` is missing" } }
+            memory.insert(path, line, needed(order.insert_text, "insert_text")?)?
+        },
+        "delete" => {
+            let path = path_of(order.path, "path")?
+            if path == ROOT { fail No { why: "Error: $ROOT itself can't be deleted" } }
+            if !memory.has(path) { fail No { why: "Error: The path $path does not exist" } }
+            memory.files = memory.files.filter { file => !is_in(file.path, path) }
+            "Successfully deleted $path"
+        },
+        "rename" => {
+            let from = path_of(order.old_path, "old_path")?
+            let to = path_of(order.new_path, "new_path")?
+            if from == ROOT { fail No { why: "Error: $ROOT itself can't be renamed" } }
+            if !memory.has(from) { fail No { why: "Error: The path $from does not exist" } }
+            if to == ROOT || memory.has(to) { fail No { why: "Error: The destination $to already exists" } }
+            if is_in(to, from) { fail No { why: "Error: $from can't be moved into itself" } }
+            memory.room_for(to)?
+            // Moving a directory makes the paths in it longer, too.
+            for file in memory.files {
+                if is_in(file.path, from) && clean(moved(file.path, from, to)) is .None { fail No { why: "Error: $to is too long" } }
+            }
+            for file in mut memory.files { if is_in(file.path, from) { file.path = moved(file.path, from, to) } }
+            sort_files(mut memory)
+            "Successfully renamed $from to $to"
+        },
+        other => fail No { why: "Error: there is no command `$other`" },
+    }
+}
+
+priv fn moved(path: str, from: str, to: str) -> str { "$to${path[from.len()..path.len()]}" }
+
+priv fn sort_files(mut memory: Memory) { memory.files.sort_by { a, b => a.path.cmp(b.path) } }
+
+priv fn Memory.find(memory: Memory, path: str) -> Option<u64> { memory.files.find_index { file => file.path == path } }
+
+/// Whether there is a file or a directory at `path`. The root is always there.
+priv fn Memory.has(memory: Memory, path: str) -> bool {
+    path == ROOT || memory.files.find_index({ file => is_in(file.path, path) }) is .Some(_)
+}
+
+/// What stands in the way of a new file at `path`, or empty.
+priv fn Memory.blocked(memory: Memory, path: str) -> str {
+    if memory.has(path) { return path.clone() }
+    for file in memory.files { if is_in(path, file.path) { return file.path.clone() } }
+    ""
+}
+
+/// A file can't be a directory as well.
+priv fn Memory.room_for(memory: Memory, path: str) fails { No } {
+    let file = memory.blocked(path)
+    if !file.is_empty() { fail No { why: "Error: $file is a file, not a directory" } }
+}
+
+priv fn Memory.fits(memory: Memory, text: str) fails { No } {
+    if text.len() > memory.max_file_bytes {
+        fail No { why: "Error: this would make a file of ${text.len()} bytes, and the most is ${memory.max_file_bytes}. Shorten it, or use another file." }
+    }
+}
+
+priv fn Memory.view(memory: Memory, path: str, range: Option<Vec<i64>>) -> str fails { No } {
+    if memory.find(path) is .Some(at) { return view_file(memory.files[at], range)? }
+    if !memory.has(path) { fail No { why: "The path $path does not exist. Please provide a valid path." } }
+    let sizes: Vec<(str, u64)> = [(path.clone(), 0)]
+    for file in memory.files {
+        if !is_in(file.path, path) { continue }
+        sizes[0].1 += file.text.len()
+        // What is deeper than two levels counts for its directory.
+        let below = file.path[path.len() + 1..file.path.len()].clone()
+        let names = std.text.split(below, "/")
+        let here = path.clone()
+        for level in 0..std.num.min(names.len(), 2) {
+            if names[level].starts_with(".") || names[level] == "node_modules" { break }
+            here.push("/${names[level]}")
+            match sizes.find_index({ entry => entry.0 == here }) {
+                .Some(at) => sizes[at].1 += file.text.len(),
+                .None => sizes.push((here.clone(), file.text.len())),
+            }
+        }
+    }
+    let out = "Here're the files and directories up to 2 levels deep in $path, excluding hidden items and node_modules:"
+    for (name, bytes) in sizes { out.push("\n${size(bytes)}\t$name") }
+    out
+}
+
+/// Such as "512B", "1.5K" or "1.2M".
+priv fn size(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}B" }
+    let (unit, name): (u64, str) = if bytes < 1_048_576 { (1024, "K") } else { (1_048_576, "M") }
+    let tenths = bytes / unit * 10 + bytes % unit * 10 / unit
+    "${tenths / 10}.${tenths % 10}$name"
+}
+
+priv fn view_file(file: MemoryFile, range: Option<Vec<i64>>) -> str fails { No } {
+    let lines = lines_of(file.text)
+    let count = lines.len()
+    if count > 999_999 { fail No { why: "File ${file.path} exceeds maximum line limit of 999,999 lines." } }
+    let from: u64 = 1
+    let to = count
+    if range is .Some(ends) {
+        let wrong = No { why: "Error: Invalid `view_range`. It should be [first line, last line], within [1, $count], and the last can be -1 for the end of the file." }
+        if ends.len() != 2 || ends[0] < 1 || ends[0].to_u64() > count || (ends[1] != -1 && ends[1] < ends[0]) { fail wrong }
+        from = ends[0].to_u64()
+        if ends[1] != -1 { to = std.num.min(ends[1].to_u64(), count) }
+    }
+    let out = "Here's the content of ${file.path} with line numbers:"
+    let room = VIEW_MAX_BYTES
+    for n in from..to + 1 {
+        let line = lines[n - 1]
+        if line.len() + 8 > room {
+            // A single long line would otherwise never be seen at all.
+            if n == from { out.push("\n${numbered(n, line[0..line.floor_char_boundary(room)])}") }
+            let next = if n == from { n + 1 } else { n }
+            out.push("\n(cut off here: the file has $count lines${if next <= count { ", go on with view_range [$next, -1]" } else { "" }})")
+            break
+        }
+        room -= line.len() + 8
+        out.push("\n${numbered(n, line)}")
+    }
+    out
+}
+
+/// Without an empty one after the last line break.
+priv fn lines_of(text: str) -> Vec<str> {
+    let lines = std.text.split(text, "\n")
+    if lines.len() > 0 && lines[lines.len() - 1].is_empty() { let _ = lines.try_remove(lines.len() - 1) }
+    lines
+}
+
+priv fn numbered(n: u64, line: str) -> str {
+    let number = "$n"
+    while number.len() < 6 { number = " $number" }
+    "$number\t$line"
+}
+
+priv fn Memory.replace(mut memory: Memory, path: str, old: str, new: str) -> str fails { No } {
+    let .Some(at) = memory.find(path) else { fail No { why: "Error: The path $path does not exist. Please provide a valid path." } }
+    if old.is_empty() { fail No { why: "Error: `old_str` is empty" } }
+    let text = memory.files[at].text.clone()
+    let places = places_of(text, old)
+    if places.is_empty() { fail No { why: "No replacement was performed, old_str `$old` did not appear verbatim in $path." } }
+    if places.len() > 1 {
+        let lines: Vec<str> = []
+        for place in places {
+            let line = "${line_at(text, place)}"
+            if !lines.contains(line) { lines.push(line) }
+        }
+        fail No { why: "No replacement was performed. Multiple occurrences of old_str `$old` in lines: ${std.text.join(lines, ", ")}. Please ensure it is unique" }
+    }
+    let start = places[0]
+    let changed = "${text[0..start]}$new${text[start + old.len()..text.len()]}"
+    memory.fits(changed)?
+    memory.files[at].text = changed.clone()
+    let first = line_at(changed, start)
+    let last = first + std.text.count(new, "\n")
+    let lines = lines_of(changed)
+    let out = "The memory file has been edited."
+    for n in std.u64.saturating_sub(first, 3)..std.num.min(last + 3, lines.len()) {
+        // What was written just now, Claude knows. The snippet is for finding the place.
+        if out.len() > 2_000 { break }
+        out.push("\n${numbered(n + 1, lines[n])}")
+    }
+    out
+}
+
+/// Where `needle` begins, also where it overlaps with itself.
+priv fn places_of(text: str, needle: str) -> Vec<u64> {
+    let places: Vec<u64> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let .Some(at) = std.text.find_sub_in(text, from, text.len(), needle) else { break }
+        places.push(at)
+        // Enough to say that it isn't unique.
+        if places.len() == 20 { break }
+        from = at + 1
+    }
+    places
+}
+
+/// The line of a position, from 1.
+priv fn line_at(text: str, at: u64) -> u64 { std.text.count(text[0..at], "\n") + 1 }
+
+priv fn Memory.insert(mut memory: Memory, path: str, line: i64, text: str) -> str fails { No } {
+    let .Some(at) = memory.find(path) else { fail No { why: "Error: The path $path does not exist" } }
+    let lines = lines_of(memory.files[at].text)
+    if line < 0 || line.to_u64() > lines.len() {
+        fail No { why: "Error: Invalid `insert_line` parameter: $line. It should be within the range of lines of the file: [0, ${lines.len()}]" }
+    }
+    // Whole lines, or the new text would end up in the middle of an old one.
+    let out = ""
+    for n in 0..lines.len() + 1 {
+        if n.to_i64() == line {
+            out.push(text)
+            if !text.is_empty() && !text.ends_with("\n") { out.push("\n") }
+        }
+        if n < lines.len() { out.push("${lines[n]}\n") }
+    }
+    memory.fits(out)?
+    memory.files[at].text = out
+    "The file $path has been edited."
+}
+
+priv fn needed(value: Option<str>, name: str) -> str fails { No } {
+    match value { .Some(text) => text.clone(), .None => fail No { why: "Error: `$name` is missing" } }
+}
+
+priv fn path_of(value: Option<str>, name: str) -> str fails { No } {
+    let path = needed(value, name)?
+    match clean(path) { .Some(good) => good, .None => fail No { why: "Error: `$name` has to be a path in $ROOT, without `.` or `..`" } }
+}
+
+/// The path without a slash at its end, or `.None` if it isn't one in the memory. The names are only keys here,
+/// but a program can make files of them, so nothing gets in that could lead somewhere else.
+priv fn clean(path: str) -> Option<str> {
+    let whole = path.clone()
+    if whole.ends_with("/") { whole = whole.strip_suffix("/") ?? "" }
+    if whole == ROOT { return .Some(whole) }
+    if !whole.starts_with("$ROOT/") || whole.len() > 1_000 { return .None }
+    for byte in std.bytes.of_str(whole) { if byte < 32 || byte == 127 || byte == 92 { return .None } }
+    // Such as `%2e%2e%2f`, for whoever decodes it later.
+    let lower = std.text.lower(whole)
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00") { return .None }
+    for name in std.text.split(whole, "/")[2..] { if name.is_empty() || name == "." || name == ".." || name.len() > 200 { return .None } }
+    .Some(whole)
+}
+
+/// Whether `path` is `at`, or something in the directory `at`.
+priv fn is_in(path: str, at: str) -> bool { path == at || path.starts_with("$at/") }

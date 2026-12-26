@@ -91,6 +91,8 @@ class Fake(BaseHTTPRequestHandler):
             if "output_config" in body:
                 assert turns[0]["content"][0]["source"] == {"type": "file", "file_id": "file_1"}
                 content, stop = [{"type": "text", "text": '{"stars":5,"liked":["the bread"]}'}], "end_turn"
+            elif {"type": "memory_20250818", "name": "memory"} in body.get("tools", []):
+                content, stop = self.notes(turns)
             elif len(turns) == 1:
                 content, stop = CALL, "tool_use"
             else:
@@ -109,6 +111,22 @@ class Fake(BaseHTTPRequestHandler):
             self.send_header("retry-after", "1.5")
         self.end_headers()
         self.wfile.write(data)
+
+    def notes(self, turns):
+        """Looks into the memory, writes something down if it is empty, and says what it found."""
+        def ask(**order):
+            return [{"type": "tool_use", "id": f"toolu_{len(turns)}", "name": "memory", "input": order}], "tool_use"
+        if len(turns) == 1:
+            return ask(command="view", path="/memories")
+        result = turns[-1]["content"][0]
+        assert not result["is_error"], result
+        if "\t/memories/tea.txt" in result["content"]:
+            return ask(command="view", path="/memories/tea.txt")
+        if "with line numbers" in result["content"]:
+            return [{"type": "text", "text": "I remember: " + result["content"].split("\t")[-1]}], "end_turn"
+        if "created" in result["content"]:
+            return [{"type": "text", "text": "Noted."}], "end_turn"
+        return ask(command="create", path="/memories/tea.txt", file_text="likes tea\n")
 
     def stream(self, model):
         self.send_response(200)

@@ -17,8 +17,8 @@ Milestones 1 to 7 are done and tested against a fake server. Nothing has been ru
    - run `just example`, `just story` and `just review` against the real API, and correct what differs in `v0.1.1`;
    - the awesome-blood lists.
 
-10. **More tools.** MCP servers and tool search are done: ADR 0010. Next could be the memory tool, which needs a place to keep files.
+10. **More tools.** Done: MCP servers and tool search (ADR 0010), and the memory tool (ADR 0011).
 
-Left for later: `speed`, and the memory, bash and editor tools. They work through `extra` and `ServerTool.Raw`.
+Left for later: `speed`, and the bash and editor tools. They work through `extra` and `ServerTool.Raw`.
 
 Out of scope: other providers, an agent framework, Claude Code.

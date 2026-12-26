@@ -1,0 +1,170 @@
+namespace kvasir
+
+/// The result of a command, with "!" before an error.
+priv fn told(mut memory: Memory, input: str) -> str {
+    let output = memory.run(Call { id: "t", name: "memory", input: input.clone() })
+    "${if output.is_error { "!" } else { "" }}${output.content}"
+}
+
+priv fn filled(files: Vec<(str, str)>) -> Memory {
+    let memory = Memory.new()
+    for (path, text) in files { memory.files.push(MemoryFile { path: "/memories/$path", text: text.clone() }) }
+    sort_files(mut memory)
+    memory
+}
+
+test "a memory from the first look to the last" {
+    let memory = Memory.new()
+    let head = "Here're the files and directories up to 2 levels deep in /memories, excluding hidden items and node_modules:"
+    let steps: Vec<(str, str)> = [
+        (r#"{"command":"view","path":"/memories"}"#, "$head\n0B\t/memories"),
+        (r#"{"command":"create","path":"/memories/a.txt","file_text":"one\ntwo\n"}"#, "File created successfully at: /memories/a.txt"),
+        (r#"{"command":"create","path":"/memories/a.txt","file_text":""}"#, "!Error: File /memories/a.txt already exists"),
+        (r#"{"command":"view","path":"/memories/a.txt"}"#, "Here's the content of /memories/a.txt with line numbers:\n     1\tone\n     2\ttwo"),
+        (r#"{"command":"str_replace","path":"/memories/a.txt","old_str":"two","new_str":"2"}"#, "The memory file has been edited.\n     1\tone\n     2\t2"),
+        (r#"{"command":"insert","path":"/memories/a.txt","insert_line":1,"insert_text":"1.5"}"#, "The file /memories/a.txt has been edited."),
+        (r#"{"command":"rename","old_path":"/memories/a.txt","new_path":"/memories/d/b.txt"}"#, "Successfully renamed /memories/a.txt to /memories/d/b.txt"),
+        (r#"{"command":"view","path":"/memories/"}"#, "$head\n10B\t/memories\n10B\t/memories/d\n10B\t/memories/d/b.txt"),
+        (r#"{"command":"str_replace","path":"/memories/d/b.txt","old_str":"1.5\n"}"#, "The memory file has been edited.\n     1\tone\n     2\t2"),
+    ]
+    for (input, says) in steps { assert told(mut memory, input) == says }
+    assert memory.files() == [MemoryFile { path: "/memories/d/b.txt", text: "one\n2\n" }]
+    assert told(mut memory, r#"{"command":"delete","path":"/memories/d"}"#) == "Successfully deleted /memories/d"
+    assert memory == Memory.new()
+}
+
+test "no path leads out of the memory" {
+    for path in ["", "/", "/etc/passwd", "memories/a", "/memoriesx", "/memories/../a", "/memories/a/../../b", "/memories/..", "/memories/./a", "/memories//a", "/memories/a//", "/memories/..\\a", "/memories/%2E%2e%2fa", "/memories/a%5cb", "/memories/a\nb", "/memories/a\u{0}b"] {
+        let memory = filled([("a", "x")])
+        let same = memory.clone()
+        let quoted = std.json.encode(path)
+        for input in [
+            "{\"command\":\"view\",\"path\":$quoted}", "{\"command\":\"create\",\"path\":$quoted,\"file_text\":\"\"}", "{\"command\":\"delete\",\"path\":$quoted}",
+            "{\"command\":\"str_replace\",\"path\":$quoted,\"old_str\":\"x\"}", "{\"command\":\"insert\",\"path\":$quoted,\"insert_line\":0,\"insert_text\":\"y\"}",
+            "{\"command\":\"rename\",\"old_path\":$quoted,\"new_path\":\"/memories/b\"}", "{\"command\":\"rename\",\"old_path\":\"/memories/a\",\"new_path\":$quoted}",
+        ] { assert told(mut memory, input).contains("has to be a path in /memories") }
+        assert memory == same
+        assert (try Memory.from_json("{$quoted:\"\"}")) is .Err(.Setup { .. })
+    }
+}
+
+test "what can't be done is explained, and changes nothing" {
+    let memory = filled([("a", "x x\nx"), ("d/b", "aaa"), ("e/c", "")])
+    memory.max_file_bytes = 10
+    memory.max_files = 3
+    let same = memory.clone()
+    for (input, says) in [
+        ("{}", "command"),
+        ("[]", "the input doesn't fit"),
+        (r#"{"command":"view","pa"#, "the input doesn't fit"),
+        (r#"{"command":"look"}"#, "there is no command `look`"),
+        (r#"{"command":"view"}"#, "`path` is missing"),
+        (r#"{"command":"view","path":"/memories/z"}"#, "The path /memories/z does not exist. Please provide a valid path."),
+        (r#"{"command":"view","path":"/memories/a","view_range":[0,1]}"#, "Invalid `view_range`"),
+        (r#"{"command":"view","path":"/memories/a","view_range":[3,-1]}"#, "Invalid `view_range`"),
+        (r#"{"command":"view","path":"/memories/a","view_range":[2,1]}"#, "Invalid `view_range`"),
+        (r#"{"command":"view","path":"/memories/a","view_range":[1]}"#, "Invalid `view_range`"),
+        (r#"{"command":"create","path":"/memories/z"}"#, "`file_text` is missing"),
+        (r#"{"command":"create","path":"/memories/z","file_text":""}"#, "there are already 3 files"),
+        (r#"{"command":"create","path":"/memories/a/z","file_text":""}"#, "/memories/a is a file, not a directory"),
+        (r#"{"command":"create","path":"/memories/d","file_text":""}"#, "already exists"),
+        (r#"{"command":"create","path":"/memories","file_text":""}"#, "already exists"),
+        (r#"{"command":"str_replace","path":"/memories/d","old_str":"a"}"#, "Error: The path /memories/d does not exist. Please provide a valid path."),
+        (r#"{"command":"str_replace","path":"/memories/a","old_str":""}"#, "`old_str` is empty"),
+        (r#"{"command":"str_replace","path":"/memories/a","old_str":"q"}"#, "No replacement was performed, old_str `q` did not appear verbatim in /memories/a."),
+        (r#"{"command":"str_replace","path":"/memories/a","old_str":"x"}"#, "Multiple occurrences of old_str `x` in lines: 1, 2. Please ensure it is unique"),
+        (r#"{"command":"str_replace","path":"/memories/d/b","old_str":"aa"}"#, "in lines: 1."),
+        (r#"{"command":"str_replace","path":"/memories/d/b","old_str":"aaa","new_str":"12345678901"}"#, "a file of 11 bytes, and the most is 10"),
+        (r#"{"command":"insert","path":"/memories/d","insert_line":0,"insert_text":"a"}"#, "Error: The path /memories/d does not exist"),
+        (r#"{"command":"insert","path":"/memories/a","insert_line":3,"insert_text":"a"}"#, "Error: Invalid `insert_line` parameter: 3. It should be within the range of lines of the file: [0, 2]"),
+        (r#"{"command":"insert","path":"/memories/a","insert_line":-1,"insert_text":"a"}"#, "parameter: -1."),
+        (r#"{"command":"insert","path":"/memories/a","insert_line":0,"insert_text":"12345"}"#, "the most is 10"),
+        (r#"{"command":"delete","path":"/memories/"}"#, "/memories itself can't be deleted"),
+        (r#"{"command":"delete","path":"/memories/z"}"#, "Error: The path /memories/z does not exist"),
+        (r#"{"command":"rename","old_path":"/memories","new_path":"/memories/z"}"#, "/memories itself can't be renamed"),
+        (r#"{"command":"rename","old_path":"/memories/z","new_path":"/memories/y"}"#, "Error: The path /memories/z does not exist"),
+        (r#"{"command":"rename","old_path":"/memories/a","new_path":"/memories/d"}"#, "Error: The destination /memories/d already exists"),
+        (r#"{"command":"rename","old_path":"/memories/d","new_path":"/memories/d/e"}"#, "into itself"),
+        (r#"{"command":"rename","old_path":"/memories/d","new_path":"/memories/a/e"}"#, "/memories/a is a file"),
+    ] {
+        let answer = told(mut memory, input)
+        assert answer.starts_with("!") && answer.contains(says)
+        assert memory == same
+    }
+    assert memory.run(Call { id: "t", name: "weather", input: "{}" }).is_error
+}
+
+test "a directory is listed two levels deep, without what is hidden" {
+    let big = std.text.from_utf8_lossy(Vec.filled(1536, 120u8))
+    let memory = filled([("a/b/c/d", big), ("a/.x", "12"), (".hidden/y", "1"), ("node_modules/z", "1"), ("ab", "ă")])
+    assert told(mut memory, r#"{"command":"view","path":"/memories"}"#).ends_with(":\n1.5K\t/memories\n1.5K\t/memories/a\n1.5K\t/memories/a/b\n2B\t/memories/ab")
+    assert told(mut memory, r#"{"command":"view","path":"/memories/a/b"}"#).ends_with("in /memories/a/b, excluding hidden items and node_modules:\n1.5K\t/memories/a/b\n1.5K\t/memories/a/b/c\n1.5K\t/memories/a/b/c/d")
+    assert size(1023) == "1023B" && size(1024) == "1.0K" && size(1_258_292) == "1.2M"
+    // Only "a" moves, not "ab".
+    let _ = told(mut memory, r#"{"command":"rename","old_path":"/memories/a","new_path":"/memories/q"}"#)
+    let paths: Vec<str> = []
+    for file in memory.files() { paths.push(file.path.clone()) }
+    assert paths == ["/memories/.hidden/y", "/memories/ab", "/memories/node_modules/z", "/memories/q/.x", "/memories/q/b/c/d"]
+}
+
+test "a long file is read in parts" {
+    let text = ""
+    for i in 0..3_000 { text.push("line $i\n") }
+    let memory = filled([("a", text), ("b", std.text.replace(std.text.from_utf8_lossy(Vec.filled(20_000, 120u8)), "x", "ă")), ("c", "")])
+    let first = told(mut memory, r#"{"command":"view","path":"/memories/a"}"#)
+    assert first.len() < 16_300 && first.contains("the file has 3000 lines, go on with view_range [")
+    let part = told(mut memory, r#"{"command":"view","path":"/memories/a","view_range":[2999,9999]}"#)
+    assert part.ends_with(":\n  2999\tline 2998\n  3000\tline 2999")
+    let wide = told(mut memory, r#"{"command":"view","path":"/memories/b"}"#)
+    assert wide.contains("     1\tă") && wide.ends_with("(cut off here: the file has 1 lines)")
+    assert told(mut memory, r#"{"command":"view","path":"/memories/c"}"#) == "Here's the content of /memories/c with line numbers:"
+}
+
+test "a directory can't move to where its paths get too long" {
+    let name = std.text.from_utf8_lossy(Vec.filled(190, 120u8))
+    let memory = filled([("d/$name/$name/$name", "x")])
+    let same = memory.clone()
+    assert told(mut memory, "{\"command\":\"rename\",\"old_path\":\"/memories/d\",\"new_path\":\"/memories/$name/$name/$name\"}").contains("is too long")
+    assert memory == same
+}
+
+test "text goes in between whole lines" {
+    let cases: Vec<(str, u64, str, str)> = [("", 0, "a", "a\n"), ("a", 1, "b", "a\nb\n"), ("a\nb", 0, "0\n", "0\na\nb\n"), ("a\n\n", 2, "c", "a\n\nc\n"), ("a", 0, "", "a\n")]
+    for (old, line, new, result) in cases {
+        let memory = filled([("f", old.clone())])
+        let _ = told(mut memory, "{\"command\":\"insert\",\"path\":\"/memories/f\",\"insert_line\":$line,\"insert_text\":${std.json.encode(new)}}")
+        assert memory.files()[0].text == result
+    }
+}
+
+test "a memory is kept as JSON" {
+    let memory = filled([("ă \"b\"", "x\n\"y\"\t"), ("c", "")])
+    assert Memory.from_json(memory.to_json())? == memory
+    assert Memory.from_json("{}")? == Memory.new()
+    for json in ["", "[]", "{", "{} {}", r#"{"/memories/a":1}"#, r#"{"/memories":""}"#, r#"{"/memories/a":"","/memories/a":""}"#, r#"{"/memories/a":"","/memories/a/b":""}"#, r#"{"/memories/a/b":"","/memories/a":""}"#, r#"{"/memories/a/":""}"#] {
+        assert (try Memory.from_json(json)) is .Err(.Setup { .. })
+    }
+}
+
+test "Claude writes something down in the loop" {
+    let write = r#"{"type":"tool_use","id":"t","name":"memory","input":{"command":"create","path":"/memories/a","file_text":"Likes tea"}}"#
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([answer("tool_use", write), answer("end_turn", TEXT)]) } {
+        let request = greeting()
+        request.server_tools = [.Memory]
+        let memory = Memory.new()
+        let _ = Claude.new("k").run_tools(mut request) { call => memory.run(call) }?
+        assert memory.to_json() == r#"{"/memories/a":"Likes tea"}"#
+        assert request.to_json().contains(r#""tools":[{"type":"memory_20250818","name":"memory"}]"#)
+        assert request.turns[2] == .User { parts: [result("t", "File created successfully at: /memories/a", false)] }
+    }
+}
+
+test "no damaged command makes the memory trap" {
+    let d = Damager { seed: 9 }
+    for i in 0..3_000 {
+        let memory = filled([("a", "ă\nb"), ("d/b", "x")])
+        let input = [r#"{"command":"view","path":"/memories/a","view_range":[1,2]}"#, r#"{"command":"insert","path":"/memories/a","insert_line":1,"insert_text":"c"}"#, r#"{"command":"str_replace","path":"/memories/a","old_str":"ă","new_str":"y"}"#, r#"{"command":"rename","old_path":"/memories/d","new_path":"/memories/e"}"#][i % 4]
+        let _ = told(mut memory, std.text.from_utf8_lossy(damage(mut d, input)))
+        assert Memory.from_json(memory.to_json())? == memory
+    }
+}
