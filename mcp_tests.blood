@@ -1,0 +1,114 @@
+namespace kvasir
+
+test "MCP servers are encoded as the API documents it" {
+    let plain = McpServer.new("calendar", "https://a/mcp")
+    assert mcp_server_json(plain) == r#"{"type":"url","url":"https://a/mcp","name":"calendar"}"#
+    assert mcp_server_json(plain.with_token(" t\"1\n")) == r#"{"type":"url","url":"https://a/mcp","name":"calendar","authorization_token":"t\"1"}"#
+    let cases: Vec<(McpServer, str)> = [
+        (plain.clone(), ""),
+        (McpServer { tools: .Only { names: ["a", "b", "a"] }, ..plain.clone() }, r#","default_config":{"enabled":false},"configs":{"a":{"enabled":true},"b":{"enabled":true}}"#),
+        (McpServer { tools: .Except { names: ["a"] }, ..plain.clone() }, r#","configs":{"a":{"enabled":false}}"#),
+        (McpServer { deferred: true, ..plain.clone() }, r#","default_config":{"defer_loading":true}"#),
+        (McpServer { tools: .Only { names: ["a", "b"] }, deferred: true, loaded: ["a"], ..plain.clone() }, r#","default_config":{"enabled":false,"defer_loading":true},"configs":{"a":{"enabled":true,"defer_loading":false},"b":{"enabled":true}}"#),
+        (McpServer { deferred: true, loaded: ["c"], ..plain.clone() }, r#","default_config":{"defer_loading":true},"configs":{"c":{"defer_loading":false}}"#),
+        (McpServer { loaded: ["c"], ..plain.clone() }, ""),
+        (McpServer { pinned: .Some("[{}]"), cache: .Some(.FiveMinutes), ..plain.clone() }, r#","tools":[{}],"cache_control":{"type":"ephemeral"}"#),
+    ]
+    for (server, more) in cases {
+        let json = mcp_toolset_json(server)
+        assert json == "{\"type\":\"mcp_toolset\",\"mcp_server_name\":\"calendar\"$more}"
+        let _ = std.json.format_pretty(json)?
+    }
+}
+
+test "a request with MCP servers and a search for tools" {
+    let request = greeting()
+    request.tools = [Tool { name: "a", description: "", input_schema: "{}" }, Tool { name: "b", description: "", input_schema: "{}" }]
+    request.defer_tools(["b"])
+    request.defer_tools(["a"])
+    request.mcp_servers = [McpServer.new("s", "https://s")]
+    assert request.to_json() == r#"{"model":"m","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]}],"tools":[{"name":"a","description":"","input_schema":{}},{"name":"b","description":"","input_schema":{},"defer_loading":true},{"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"},{"type":"mcp_toolset","mcp_server_name":"s"}],"mcp_servers":[{"type":"url","url":"https://s","name":"s"}]}"#
+    assert server_tool_json(.ToolSearch { by: .Regex }) == r#"{"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex"}"#
+    assert part_json(.ToolReference { tool: "a" }) == r#"{"type":"tool_reference","tool_name":"a"}"#
+    assert verdict(Claude.new("k"), request) == ""
+}
+
+test "a token is neither shown nor put into an error" {
+    let request = greeting()
+    request.mcp_servers = [McpServer.new("s", "http://s").with_token("top-secret")]
+    assert !"$request".contains("top-secret")
+    let why = verdict(Claude.new("k"), request)
+    assert why.contains("https://") && !why.contains("top-secret")
+}
+
+test "what the API refuses about tools is not sent" {
+    let good = McpServer.new("s", "https://s")
+    let tool = Tool { name: "a", description: "", input_schema: "{}", deferred: true }
+    let servers: Vec<(Vec<McpServer>, str)> = [
+        ([McpServer.new("", "https://s")], "needs a name"),
+        ([good.clone(), McpServer.new("s", "https://t")], "two MCP servers"),
+        ([McpServer.new("s", "http://s")], "https://"),
+        ([McpServer { pinned: .Some("[],\"name\":\"x\""), ..good.clone() }], "not a JSON list"),
+        ([McpServer { pinned: .Some("{}"), ..good.clone() }], "not a JSON list"),
+        ([McpServer { pinned: .Some(" [] "), ..good.clone() }], ""),
+    ]
+    for (list, about) in servers {
+        let request = greeting()
+        request.mcp_servers = list.clone()
+        let why = verdict(Claude.new("k"), request)
+        assert why.contains(about) && why.is_empty() == about.is_empty()
+    }
+    let request = greeting()
+    request.tools = [tool.clone()]
+    assert verdict(Claude.new("k"), request).contains("every tool is deferred")
+    request.mcp_servers = [McpServer { deferred: true, ..good.clone() }]
+    assert verdict(Claude.new("k"), request).contains("every tool is deferred")
+    request.mcp_servers = [McpServer { deferred: true, loaded: ["x"], ..good.clone() }]
+    assert verdict(Claude.new("k"), request) == ""
+    request.tools = [Tool { cache: .Some(.OneHour), ..tool.clone() }]
+    assert verdict(Claude.new("k"), request).contains("cache mark")
+}
+
+test "the beta header of the connector is there once, and as long as its blocks are" {
+    let request = greeting()
+    request.mcp_servers = [McpServer.new("s", "https://s")]
+    assert needed_betas(request) == [MCP_BETA.clone()]
+    request.mcp_servers = []
+    request.turns.push(.Assistant { raw: [r#"{"type":"mcp_tool_listing","mcp_server_name":"s","tools":[]}"#] })
+    assert needed_betas(request) == [MCP_BETA.clone()]
+    for (own, sent) in [("mcp-client-2025-11-20", "mcp-client-2025-11-20"), ("other", "other,mcp-client-2026-11-21"), ("mcp-client-2026-11-21", "mcp-client-2026-11-21")] {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([answer("end_turn", TEXT), answer("end_turn", TEXT)]) } {
+            let claude = Claude.new("k")
+            claude.betas = [own.clone()]
+            let _ = claude.create(request)?
+            let again = request.clone()
+            again.betas = [own.clone()]
+            let _ = Claude.new("k").create(again)?
+            for req in http.ClientStubCtrl.requests() { assert req.headers.get("anthropic-beta") == .Some(sent.clone()) }
+        }
+    }
+}
+
+test "an answer with MCP blocks goes back as it came, and its list of tools can be pinned" {
+    let listing = r#"{"type":"mcp_tool_listing","mcp_server_name":"s","tools":[{"name":"echo", "input_schema":{}}]}"#
+    let call = r#"{"type":"mcp_tool_use","id":"t","name":"echo","server_name":"s","input":{"a":1}},{"type":"mcp_tool_result","tool_use_id":"t","is_error":false,"content":[{"type":"text","text":"Hello"}]}"#
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([answer("end_turn", "$listing,$call,$TEXT")]) } {
+        let request = greeting()
+        request.mcp_servers = [McpServer.new("s", "https://s")]
+        // Nothing here is for the handler.
+        let run = Claude.new("k").run_tools(mut request) { call => Output.error("called ${call.name}") }?
+        assert run.is_finished() && run.message.text() == "Done."
+        assert request.to_json().contains("$listing,$call")
+        assert run.message.mcp_tools("s") == .Some(r#"[{"name":"echo", "input_schema":{}}]"#)
+        assert run.message.mcp_tools("t") is .None
+    }
+}
+
+test "a search of your own answers with references" {
+    let search = r#"{"type":"tool_use","id":"t","name":"find","input":{}}"#
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Dice0, Script([answer("tool_use", search), answer("end_turn", TEXT)]) } {
+        let request = greeting()
+        let _ = Claude.new("k").run_tools(mut request) { _ => Output.parts([.ToolReference { tool: "a" }]) }?
+        assert request.to_json().contains(r#"{"type":"tool_result","tool_use_id":"t","content":[{"type":"tool_reference","tool_name":"a"}],"is_error":false}"#)
+    }
+}

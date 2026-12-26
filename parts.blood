@@ -64,6 +64,8 @@ pub enum ServerTool {
     WebFetch { limits: WebLimits, citations: bool, max_content_tokens: Option<u64> }
     /// Runs code in a container, which `Request.reply` takes over for the next request.
     CodeExecution
+    /// Finds tools that are `deferred`, by their names, descriptions and arguments.
+    ToolSearch { by: SearchBy }
     /// Another tool or another version, as JSON.
     Raw { json: str }
 }
@@ -164,6 +166,10 @@ priv fn server_tool_json(tool: ServerTool) -> str {
             out
         },
         .CodeExecution => r#"{"type":"code_execution_20260521","name":"code_execution"}"#,
+        .ToolSearch { by } => match by {
+            .Words => r#"{"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"}"#,
+            .Regex => r#"{"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex"}"#,
+        },
         .Raw { json } => json.clone(),
     }
 }

@@ -10,6 +10,7 @@ priv fn check(claude: Claude, request: Request) fails { Error } {
         seen.push(name.clone())
     }
     if seen.contains("stream") { fail refused("`stream` can't be set: call `Claude.stream`") }
+    check_tools(request)?
     if claude.api_version < API_VERSION { return }
     for name in ["temperature", "top_p", "top_k"] {
         if seen.contains(name) { fail refused("`$name` is gone since API version 2026-10-21") }
