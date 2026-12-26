@@ -1,0 +1,219 @@
+/// What is sent. Everything here is pure: values in, JSON text out.
+namespace kvasir
+
+@derive(Eq, Show)
+pub struct Request {
+    pub model: str
+    pub max_tokens: u64
+    pub system: str = ""
+    /// Caches the tools and `system`. Keep both the same from request to request, without dates or ids.
+    pub system_cache: Option<Cache> = .None
+    pub turns: Vec<Turn> = []
+    pub tools: Vec<Tool> = []
+    /// Tools that run at Anthropic. They come after `tools`.
+    pub server_tools: Vec<ServerTool> = []
+    pub tool_choice: Option<ToolChoice> = .None
+    /// Caches the conversation up to its last block, and moves on with it.
+    pub cache: Option<Cache> = .None
+    /// `.None` leaves it to the model.
+    pub thinking: Option<Thinking> = .None
+    pub effort: Option<Effort> = .None
+    /// Tokens for a whole task with all its tool calls, at least 20,000. Claude sees it and paces itself, but
+    /// only `max_tokens` is a limit.
+    pub task_budget: Option<u64> = .None
+    /// JSON Schema for the text of the answer. `Claude.ask` sets it.
+    pub output_schema: str = ""
+    pub stop_sequences: Vec<str> = []
+    pub fallbacks: Option<Fallbacks> = .None
+    /// Where code runs. `reply` sets it, so that the files of one answer are there for the next.
+    pub container: Option<str> = .None
+    /// Values of the `anthropic-beta` header for this request, next to those its fields need.
+    pub betas: Vec<str> = []
+    /// Any other field of the API: its name, and its value as JSON.
+    pub extra: Vec<(str, str)> = []
+}
+
+@derive(Eq, Show)
+pub enum Turn {
+    User { parts: Vec<Part> }
+    /// What Claude said, block for block as it arrived.
+    Assistant { raw: Vec<str> }
+    /// An instruction in the middle of the conversation, which keeps the cache that a new `system` would lose.
+    /// Right after a user turn, and not on every model.
+    System { text: str }
+}
+
+@derive(Eq, Show)
+pub enum Part {
+    Text { text: str }
+    Image { source: Source }
+    /// A PDF or a text. `context` is for Claude only and never cited. Citations are on for all documents of a
+    /// request or for none.
+    Document { source: Source, title: str, context: str, citations: bool }
+    /// Something your own search found. `source` is an address or a name of your own.
+    SearchResult { source: str, title: str, texts: Vec<str>, citations: bool }
+    /// The answer to a `Block.ToolUse`, by its id.
+    ToolResult { id: str, content: str, is_error: bool }
+    /// The same with images, documents or search results.
+    ToolResultParts { id: str, parts: Vec<Part>, is_error: bool }
+    /// Everything up to and with this part goes into the cache. The API takes four such marks.
+    Cached { part: Box<Part>, cache: Cache }
+    /// A block this package has no type for yet, as JSON.
+    Raw { json: str }
+}
+
+@derive(Eq, Show)
+pub struct Tool {
+    pub name: str
+    pub description: str
+    /// JSON Schema of the input.
+    pub input_schema: str
+    /// Claude's input then always fits the schema.
+    pub strict: bool = false
+    /// Caches the tools up to and with this one.
+    pub cache: Option<Cache> = .None
+}
+
+pub fn Request.new(model: str, max_tokens: u64) -> Request { Request { model: model.clone(), max_tokens } }
+
+pub fn Request.user(mut request: Request, text: str) {
+    request.turns.push(.User { parts: [.Text { text: text.clone() }] })
+}
+
+/// A turn of more than text: `request.user_parts([.Image { source }, .Text { text: "What is this?" }])`.
+pub fn Request.user_parts(mut request: Request, move parts: Vec<Part>) { request.turns.push(.User { parts }) }
+
+/// Adds an answer to the conversation, so that the next request carries on from it.
+pub fn Request.reply(mut request: Request, message: Message) {
+    let raw: Vec<str> = []
+    for part in message.content { raw.push(part.raw.clone()) }
+    request.turns.push(.Assistant { raw })
+    if message.container is .Some(id) { request.container = .Some(id.clone()) }
+}
+
+/// The part, marked for the cache.
+pub fn Part.cached(part: Part, cache: Cache) -> Part { .Cached { part: Box.new(part.clone()), cache } }
+
+/// The body of a request, as JSON text.
+pub fn Request.to_json(request: Request) -> str {
+    let out = "{"
+    for (name, json) in fields_of(request) { out.push("${if out.len() > 1 { "," } else { "" }}${std.json.encode(name)}:$json") }
+    out.push("}")
+    out
+}
+
+/// Every field there is, with its value as JSON.
+priv fn fields_of(request: Request) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = [("model", std.json.encode(request.model)), ("max_tokens", "${request.max_tokens}")]
+    if !request.system.is_empty() {
+        all.push(("system", match request.system_cache {
+            .None => std.json.encode(request.system),
+            .Some(cache) => "[${with_cache("{\"type\":\"text\",\"text\":${std.json.encode(request.system)}}", cache)}]",
+        }))
+    }
+    let turns: Vec<str> = []
+    for turn in request.turns { turns.push(turn_json(turn)) }
+    all.push(("messages", "[${std.text.join(turns, ",")}]"))
+    let tools: Vec<str> = []
+    for tool in request.tools { tools.push(tool_json(tool)) }
+    for tool in request.server_tools { tools.push(server_tool_json(tool)) }
+    if !tools.is_empty() { all.push(("tools", "[${std.text.join(tools, ",")}]")) }
+    if request.tool_choice is .Some(choice) { all.push(("tool_choice", choice_json(choice))) }
+    if request.cache is .Some(cache) { all.push(("cache_control", cache_json(cache))) }
+    if request.thinking is .Some(thinking) { all.push(("thinking", thinking_json(thinking))) }
+    let output = request.output_config()
+    if !output.is_empty() { all.push(("output_config", output)) }
+    if !request.stop_sequences.is_empty() { all.push(("stop_sequences", std.json.encode(request.stop_sequences))) }
+    if request.fallbacks is .Some(fallbacks) { all.push(("fallbacks", fallbacks_json(fallbacks))) }
+    if request.container is .Some(id) { all.push(("container", std.json.encode(id))) }
+    for (name, json) in request.extra { all.push((name.clone(), json.clone())) }
+    all
+}
+
+/// Empty if there is nothing in it.
+priv fn Request.output_config(request: Request) -> str {
+    let all: Vec<str> = []
+    if request.effort is .Some(effort) { all.push("\"effort\":\"${effort_name(effort)}\"") }
+    if request.task_budget is .Some(total) { all.push("\"task_budget\":{\"type\":\"tokens\",\"total\":$total}") }
+    if !request.output_schema.is_empty() { all.push("\"format\":{\"type\":\"json_schema\",\"schema\":${request.output_schema}}") }
+    if all.is_empty() { "" } else { "{${std.text.join(all, ",")}}" }
+}
+
+/// The body of a request for a stream.
+pub fn Request.to_stream_json(request: Request) -> str {
+    let whole = request.to_json()
+    "${whole[0..whole.len() - 1]},\"stream\":true}"
+}
+
+/// The beta headers of what is in the request.
+priv fn needed_betas(request: Request) -> Vec<str> {
+    let betas = request.betas.clone()
+    if request.task_budget is .Some(_) { betas.push("task-budgets-2026-03-13") }
+    if request.fallbacks is .Some(_) || request.fell_back() { betas.push("server-side-fallback-2026-07-01") }
+    if request.thinking is .Some(.Adaptive { display: .Some(how) }) {
+        match how {
+            .Updates => betas.push("thinking-display-updates-2026-08-18"),
+            .Titles => betas.push("thinking-display-titles-2026-12-01"),
+            .Summarized | .Omitted => (),
+        }
+    }
+    betas
+}
+
+/// Whether an answer in the conversation came from another model. Its `fallback` block goes back too, and
+/// needs the beta header even if the request has no `fallbacks` any more.
+priv fn Request.fell_back(request: Request) -> bool {
+    for turn in request.turns {
+        if turn is .Assistant { raw } { for json in raw { if kind_of(json) is .Some("fallback") { return true } } }
+    }
+    false
+}
+
+/// The `type` of a block. What isn't JSON has none, and is left to the API.
+priv fn kind_of(json: str) -> Option<str> {
+    try { std.json.Cursor.new(std.bytes.of_str(json)).opt_str("type")? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn turn_json(turn: Turn) -> str {
+    match turn {
+        .User { parts } => "{\"role\":\"user\",\"content\":${parts_json(parts)}}",
+        .Assistant { raw } => "{\"role\":\"assistant\",\"content\":[${std.text.join(raw, ",")}]}",
+        .System { text } => "{\"role\":\"system\",\"content\":${std.json.encode(text)}}",
+    }
+}
+
+priv fn parts_json(parts: Vec<Part>) -> str {
+    let all: Vec<str> = []
+    for part in parts { all.push(part_json(part)) }
+    "[${std.text.join(all, ",")}]"
+}
+
+priv fn part_json(part: Part) -> str {
+    match part {
+        .Text { text } => "{\"type\":\"text\",\"text\":${std.json.encode(text)}}",
+        .Image { source } => "{\"type\":\"image\",\"source\":${source_json(source)}}",
+        .Document { source, title, context, citations } => {
+            let out = "{\"type\":\"document\",\"source\":${source_json(source)}"
+            if !title.is_empty() { out.push(",\"title\":${std.json.encode(title)}") }
+            if !context.is_empty() { out.push(",\"context\":${std.json.encode(context)}") }
+            if citations { out.push(CITED) }
+            out.push("}")
+            out
+        },
+        .SearchResult { source, title, texts, citations } =>
+            "{\"type\":\"search_result\",\"source\":${std.json.encode(source)},\"title\":${std.json.encode(title)},\"content\":${texts_json(texts)}${if citations { CITED } else { "" }}}",
+        .ToolResult { id, content, is_error } =>
+            "{\"type\":\"tool_result\",\"tool_use_id\":${std.json.encode(id)},\"content\":${std.json.encode(content)},\"is_error\":$is_error}",
+        .ToolResultParts { id, parts, is_error } =>
+            "{\"type\":\"tool_result\",\"tool_use_id\":${std.json.encode(id)},\"content\":${parts_json(parts)},\"is_error\":$is_error}",
+        .Cached { part: inner, cache } => with_cache(part_json(inner.view()), cache),
+        .Raw { json } => json.clone(),
+    }
+}
+
+priv const CITED: str = r#","citations":{"enabled":true}"#
+
+priv fn tool_json(tool: Tool) -> str {
+    let out = "{\"name\":${std.json.encode(tool.name)},\"description\":${std.json.encode(tool.description)},\"input_schema\":${tool.input_schema}${if tool.strict { ",\"strict\":true" } else { "" }}}"
+    match tool.cache { .Some(cache) => with_cache(out, cache), .None => out }
+}

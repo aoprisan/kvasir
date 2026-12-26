@@ -1,0 +1,193 @@
+namespace kvasir
+
+test "every kind of part is encoded as the API documents it" {
+    let cases: Vec<(Part, str)> = [
+        (.Image { source: Source.bytes("image/png", std.bytes.of_str("hi?>")) }, r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk/Pg=="}}"#),
+        (.Image { source: .Url { url: "https://a/b.png" } }, r#"{"type":"image","source":{"type":"url","url":"https://a/b.png"}}"#),
+        (.Document { source: .File { id: "file_1" }, title: "", context: "", citations: false }, r#"{"type":"document","source":{"type":"file","file_id":"file_1"}}"#),
+        (.Document { source: .Text { text: "a \"b\"" }, title: "T", context: "C", citations: true }, r#"{"type":"document","source":{"type":"text","media_type":"text/plain","data":"a \"b\""},"title":"T","context":"C","citations":{"enabled":true}}"#),
+        (.Document { source: .Pieces { texts: ["a", "b"] }, title: "", context: "", citations: false }, r#"{"type":"document","source":{"type":"content","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}}"#),
+        (.SearchResult { source: "kb://1", title: "T", texts: ["x"], citations: true }, r#"{"type":"search_result","source":"kb://1","title":"T","content":[{"type":"text","text":"x"}],"citations":{"enabled":true}}"#),
+        (.ToolResultParts { id: "t", parts: [.Image { source: .File { id: "f" } }], is_error: false }, r#"{"type":"tool_result","tool_use_id":"t","content":[{"type":"image","source":{"type":"file","file_id":"f"}}],"is_error":false}"#),
+        (Part.Text { text: "x" }.cached(.FiveMinutes), r#"{"type":"text","text":"x","cache_control":{"type":"ephemeral"}}"#),
+        (Part.Raw { json: "{ } \n" }.cached(.OneHour), r#"{ "cache_control":{"type":"ephemeral","ttl":"1h"}}"#),
+        (Part.Raw { json: "[]" }.cached(.OneHour), "[]"),
+    ]
+    for (part, json) in cases {
+        assert part_json(part) == json
+    }
+}
+
+test "every setting is encoded as the API documents it" {
+    let request = Request.new("m", 9)
+    request.system = "Be brief."
+    request.system_cache = .Some(.OneHour)
+    request.user("Hi")
+    request.turns.push(.System { text: "Now in French." })
+    request.tools.push(Tool { name: "a", description: "b", input_schema: "{}", strict: true, cache: .Some(.FiveMinutes) })
+    request.server_tools = [
+        .WebSearch { limits: WebLimits { max_uses: .Some(2), allowed: ["a.ro"] } },
+        .WebFetch { limits: WebLimits { blocked: ["b.ro"] }, citations: true, max_content_tokens: .Some(500) },
+        .CodeExecution,
+        .Raw { json: r#"{"type":"x"}"# },
+    ]
+    request.tool_choice = .Some(.Auto { one_at_a_time: true })
+    request.cache = .Some(.FiveMinutes)
+    request.thinking = .Some(.Adaptive { display: .Some(.Summarized) })
+    request.effort = .Some(.Xhigh)
+    request.task_budget = .Some(20_000)
+    request.output_schema = r#"{"type":"object"}"#
+    request.stop_sequences = ["\n"]
+    request.fallbacks = .Some(.Models { models: ["n"] })
+    request.container = .Some("c")
+    request.extra.push(("inference_geo", "\"eu\""))
+    let json = request.to_json()
+    assert json == r#"{"model":"m","max_tokens":9,"system":[{"type":"text","text":"Be brief.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]},{"role":"system","content":"Now in French."}],"tools":[{"name":"a","description":"b","input_schema":{},"strict":true,"cache_control":{"type":"ephemeral"}},{"type":"web_search_20260318","name":"web_search","max_uses":2,"allowed_domains":["a.ro"]},{"type":"web_fetch_20260318","name":"web_fetch","blocked_domains":["b.ro"],"citations":{"enabled":true},"max_content_tokens":500},{"type":"code_execution_20260521","name":"code_execution"},{"type":"x"}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true},"cache_control":{"type":"ephemeral"},"thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"xhigh","task_budget":{"type":"tokens","total":20000},"format":{"type":"json_schema","schema":{"type":"object"}}},"stop_sequences":["\n"],"fallbacks":[{"model":"n"}],"container":"c","inference_geo":"eu"}"#
+    let _ = std.json.Cursor.new(std.bytes.of_str(json)).raw()?
+    assert Claude.new("k").verdict(request) == ""
+}
+
+test "the other choices of the settings" {
+    assert thinking_json(.Adaptive { display: .None }) == r#"{"type":"adaptive"}"#
+    assert thinking_json(.Enabled { budget_tokens: 1024 }) == r#"{"type":"enabled","budget_tokens":1024}"#
+    assert thinking_json(.Disabled) == r#"{"type":"disabled"}"#
+    assert thinking_json(.BetweenTools) == r#"{"type":"between_tools"}"#
+    assert choice_json(.Auto { one_at_a_time: false }) == r#"{"type":"auto"}"#
+    assert choice_json(.None) == r#"{"type":"none"}"#
+    assert choice_json(.Any) == r#"{"type":"any"}"#
+    assert choice_json(.Tool { name: "a" }) == r#"{"type":"tool","name":"a"}"#
+    assert fallbacks_json(.Default) == "\"default\""
+}
+
+test "a feature in beta brings its header, once" {
+    let request = Request.new("m", 9)
+    assert needed_betas(request).is_empty()
+    request.thinking = .Some(.Adaptive { display: .Some(.Titles) })
+    assert needed_betas(request) == ["thinking-display-titles-2026-12-01"]
+    request.thinking = .Some(.Adaptive { display: .Some(.Updates) })
+    request.task_budget = .Some(20_000)
+    request.betas = ["mine"]
+    assert needed_betas(request) == ["mine", "task-budgets-2026-03-13", "thinking-display-updates-2026-08-18"]
+    // Another model answered, and its block goes back.
+    let later = Request.new("m", 9)
+    later.turns.push(.Assistant { raw: [r#"{"type":"fallback","from":{"model":"m"}}"#] })
+    assert needed_betas(later) == ["server-side-fallback-2026-07-01"]
+
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([answer("end_turn", TEXT)]) } {
+        let claude = Claude.new("k")
+        claude.betas = ["server-side-fallback-2026-07-01", "other"]
+        request.fallbacks = .Some(.Default)
+        request.user("Hi")
+        let _ = claude.create(request)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("anthropic-beta") == .Some("server-side-fallback-2026-07-01,other,mine,task-budgets-2026-03-13,thinking-display-updates-2026-08-18")
+    }
+}
+
+/// Why the request isn't sent, or empty.
+priv fn Claude.verdict(claude: Claude, request: Request) -> str {
+    match try check(claude, request) {
+        .Ok(_) => "",
+        .Err(error) => match error { .Setup { why } => why.clone(), _ => "$error" },
+    }
+}
+
+test "what version 2026-10-21 refuses is not sent" {
+    let claude = Claude.new("k")
+    let older = Claude.new("k")
+    older.api_version = "2023-06-01"
+    let cited = r#"{"type":"text","text":"x","citations":[{"type":"char_location"}]}"#
+    let bad: Vec<(Turn, str)> = [
+        (.Assistant { raw: [r#"{"type":"document","source":{}}"#] }, "document"),
+        (.User { parts: [.Raw { json: cited.clone() }] }, "citations"),
+        (.User { parts: [Part.Raw { json: cited.clone() }.cached(.OneHour)] }, "citations"),
+        (.User { parts: [.Raw { json: "{\"type\":\"search_result\",\"content\":[$cited]}" }] }, "citations"),
+        (.User { parts: [.ToolResultParts { id: "t", parts: [.Raw { json: "{\"type\":\"search_result\",\"content\":[$cited]}" }], is_error: false }] }, "citations"),
+    ]
+    for (turn, about) in bad {
+        let request = Request.new("m", 9)
+        request.turns.push(turn.clone())
+        assert claude.verdict(request).contains("turns[0]")
+        assert claude.verdict(request).contains(about)
+        assert older.verdict(request) == ""
+    }
+    for name in ["temperature", "top_p", "top_k"] {
+        let request = Request.new("m", 9)
+        request.extra.push((name.clone(), "1"))
+        assert claude.verdict(request).contains(name)
+        assert older.verdict(request) == ""
+    }
+    let good: Vec<Turn> = [
+        .Assistant { raw: [cited.clone()] },
+        .User { parts: [.Raw { json: r#"{"type":"text","text":"x","citations":[]}"# }] },
+        .User { parts: [.Document { source: .Text { text: "\"citations\"" }, title: "", context: "", citations: true }] },
+        .User { parts: [.SearchResult { source: "s", title: "t", texts: ["x"], citations: true }] },
+        .User { parts: [.ToolResult { id: "t", content: "\"citations\":[1]", is_error: false }] },
+        .User { parts: [.Raw { json: "\"citations\" but no JSON" }] },
+    ]
+    for turn in good {
+        let request = Request.new("m", 9)
+        request.turns.push(turn.clone())
+        assert claude.verdict(request) == ""
+    }
+}
+
+test "a field set twice is not sent" {
+    let request = Request.new("m", 9)
+    request.effort = .Some(.Low)
+    request.extra.push(("output_config", "{}"))
+    assert Claude.new("k").verdict(request).contains("`output_config` is set twice")
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        let result = try Claude.new("k").create(request)
+        assert result is .Err(.Setup { .. })
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+priv const RICH: str = r#"{"id":"m","model":"m","content":[{"type":"text","text":"x","citations":[{"type":"page_location","cited_text":"c","document_index":0,"document_title":"T","start_page_number":1,"end_page_number":2},{"type":"web_search_result_location","url":"https://a","title":null,"cited_text":"d","encrypted_index":"e"},{"type":"search_result_location","source":"kb","title":"S","search_result_index":3,"start_block_index":0,"end_block_index":1}]}],"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber"},"container":{"id":"c1","expires_at":"x"},"usage":{}}"#
+
+test "an answer has its citations, its container and the reason of a refusal" {
+    let message = read_message(RICH, .None)?
+    assert message.stop_details == .Some(r#"{"type":"refusal","category":"cyber"}"#)
+    assert message.container == .Some("c1")
+    let all = message.content[0].citations()
+    assert all.len() == 3
+    assert all[0].title == .Some("T")
+    assert all[0].index == .Some(0)
+    assert all[0].start == .Some(1)
+    assert all[0].end == .Some(2)
+    assert all[1].source == .Some("https://a")
+    assert all[1].title is .None
+    assert all[1].raw.contains("encrypted_index")
+    assert all[2].source == .Some("kb")
+    assert all[2].index == .Some(3)
+    let request = Request.new("m", 9)
+    request.reply(message)
+    assert request.container == .Some("c1")
+    let plain = read_message(r#"{"id":"m","model":"m","content":[],"stop_reason":"model_context_window_exceeded","container":null,"stop_details":null,"usage":{}}"#, .None)?
+    assert plain.stop_reason == .Some(.ContextFull)
+    request.reply(plain)
+    assert request.container == .Some("c1")
+}
+
+@derive(std.Json, Eq, Show, Schema)
+priv struct Review {
+    /// 1 to 5
+    stars: u32
+    summary: Option<str>
+}
+
+test "an answer in a type of our own" {
+    let json = r#"{"type":"text","text":"Let me see"},{"type":"text","text":"{\"stars\":4}"}"#
+    for (stop, content, fits) in [("end_turn", json.clone(), true), ("max_tokens", json.clone(), false), ("refusal", json.clone(), false), ("end_turn", TEXT, false), ("end_turn", "", false)] {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([answer(stop, content)]) } {
+            let request = greeting()
+            let got = Claude.new("k").ask<Review>(request)?
+            assert got.value.is_some() == fits
+            if got.value is .Some(review) { assert review == Review { stars: 4, summary: .None } }
+            assert request.output_schema.is_empty()
+            let sent = http.ClientStubCtrl.requests()
+            assert sent[0].body is .Json { data } && data.contains(r#""output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"stars":{"type":"integer","description":"1 to 5"},"summary":{"type":"string"}},"required":["stars"],"additionalProperties":false}}}"#)
+        }
+    }
+}

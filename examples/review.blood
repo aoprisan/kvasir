@@ -1,0 +1,72 @@
+/// Sends a review as a file, reads it into a struct, and has a second one read as a batch, which can take
+/// minutes. Needs ANTHROPIC_API_KEY: `just review`.
+namespace review
+
+@derive(std.Json, Show, kvasir.Schema)
+struct Review {
+    /// From 1, bad, to 5
+    stars: u32
+    /// What the guest liked, in a few words each
+    liked: Vec<str>
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        // Plain HTTP only to this machine, for tools/fake_claude.py.
+        let local = (std.sys.Env.var("ANTHROPIC_BASE_URL") ?? "").starts_with("http://127.0.0.1:")
+        let config = http.ClientReactorConfig { allow_http: local, allow_private_ips: local }
+        provide { http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(config) } {
+            try {
+                read_reviews()?
+                0
+            } catch {
+                std.sys.IoError { .. } => 1,
+                error => {
+                    std.sys.Stdio.eprintln("kvasir: $error")
+                    1
+                },
+            }
+        }
+    }
+}
+
+fn read_reviews() needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { kvasir.Error, std.sys.IoError } {
+    let claude = kvasir.Claude.from_env()?
+    let model = claude.model(std.sys.Env.var("KVASIR_MODEL") ?? "claude-haiku-5-5")?
+    std.sys.Stdio.write_out("${model.id} reads up to ${model.max_input_tokens ?? 0} tokens.\n")?
+
+    let request = kvasir.Request.new(model.id, 1024)
+    request.user("Read this review: The soup was cold, but what a view! And the kindest waiters.")
+    std.sys.Stdio.write_out("The second review is about ${claude.count_tokens(request)?} tokens.\n")?
+    let batch = claude.create_batch([kvasir.Entry { id: "second", request: request.typed<Review>() }])?
+
+    let text = "Lovely room, and the bread is worth the trip. We'll be back."
+    let file = claude.upload_file(kvasir.Upload { filename: "review.txt", media_type: "text/plain", bytes: std.bytes.of_str(text), expires_in_seconds: .Some(3600) })?
+    let first = kvasir.Request.new(model.id, 1024)
+    first.user_parts([.Document { source: .File { id: file.id.clone() }, title: "", context: "", citations: false }, .Text { text: "Read this review." }])
+    // The file goes whether or not there was an answer.
+    let answer = try { claude.ask<Review>(first)? }
+    claude.delete_file(file.id)?
+    show("first", answer?.value)?
+
+    let tries: u32 = 0
+    while !batch.is_ended() {
+        if tries == 60 {
+            std.sys.Stdio.eprintln("(the batch ${batch.id} is still being read; giving up)")
+            let _ = claude.cancel_batch(batch.id)?
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(if tries == 0 { 1_000 } else { 10_000 }))
+        batch = claude.batch(batch.id)?
+        tries += 1
+    }
+    claude.batch_results(batch.id) { result =>
+        if result.outcome is .Succeeded { message } { show(result.id, message.read<Review>())? } else { std.sys.Stdio.eprintln("${result.id}: not read") }
+    }?
+    claude.delete_batch(batch.id)?
+}
+
+/// No review: Claude refused, or was cut off.
+fn show(name: str, review: Option<Review>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(match review { .Some(found) => "$name: ${found.stars} of 5, liked ${std.text.join(found.liked, ", ")}\n", .None => "$name: no answer that fits\n" })?
+}

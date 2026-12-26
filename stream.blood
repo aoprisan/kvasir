@@ -1,0 +1,243 @@
+/// Reads an answer that arrives in pieces. Pure: bytes in, events out, and a `Message` at the end.
+namespace kvasir
+
+/// What happens while Claude writes. Every event of the API is one of these, in the order they came.
+@derive(Eq, Show)
+pub enum Event {
+    /// The next piece of the answer's text.
+    Text { text: str }
+    /// The next piece of a summary of Claude's thinking.
+    Thinking { thinking: str }
+    /// A block is finished, such as a tool call with all its input.
+    Block { received: Received }
+    /// Anything else, as JSON: pings, pieces of tool input, and events newer than this package.
+    Other { json: str }
+}
+
+/// Push bytes, take events until `.None`, push more. The bytes may be cut anywhere.
+pub struct Reader {
+    priv parser: http.SseParser
+    priv bytes: Vec<u8>
+    priv at: u64
+    priv request_id: Option<str>
+    /// Whether `message_start` was read. `message` is empty before it, and gets its `content` at the end.
+    priv started: bool
+    priv message: Message
+    priv open: Vec<Growing>
+    /// Finished blocks by index. They may end in another order than they began.
+    priv closed: Vec<(u64, Received)>
+    priv done: bool
+}
+
+/// A block that is still arriving. ADR 0003 says how it becomes a `Received`.
+priv struct Growing {
+    index: u64
+    /// `content_block` of `content_block_start`, as it arrived.
+    start: str
+    text: Option<str> = .None
+    thinking: Option<str> = .None
+    signature: Option<str> = .None
+    citations: Vec<str> = []
+    input: str = ""
+}
+
+pub fn Reader.new(request_id: Option<str>) -> Reader {
+    Reader {
+        parser: http.SseParser.new(), bytes: [], at: 0, request_id: request_id.clone(), started: false,
+        message: Message { id: "", model: "", content: [], stop_reason: .None, usage: Usage {}, request_id: .None },
+        open: [], closed: [], done: false,
+    }
+}
+
+pub fn Reader.push(mut reader: Reader, bytes: [u8]) {
+    // What was read already is dropped, so the buffer stays as small as what is still to be read.
+    let rest = reader.bytes.slice(reader.at, reader.bytes.len())
+    rest.append_move(bytes.to_vec())
+    reader.bytes = move rest
+    reader.at = 0
+}
+
+/// The next event, or `.None` if it needs more bytes or the message is finished.
+///
+/// After a failure the stream is of no more use. An error that Claude's side sends in the middle of a
+/// stream is `Error.Api` without a status.
+pub fn Reader.next(mut reader: Reader) -> Option<Event> fails { Error } {
+    if reader.done { return .None }
+    let found = try { reader.parser.step(reader.bytes, mut reader.at)? } catch {
+        http.BadReply { .. } => fail .Garbled { why: "an event is too large or not UTF-8" },
+    }
+    let .Some(event) = found else { return .None }
+    let result = try { reader.take(event.data)? } catch {
+        std.json.Bad { .. } => fail .Garbled { why: "an event doesn't have the shape it should" },
+        _ => ?,
+    }
+    .Some(result)
+}
+
+/// Whether the message is complete. What comes after it is ignored.
+pub fn Reader.is_done(reader: Reader) -> bool { reader.done }
+
+/// The finished message, as good as one from `create`. Fails if the stream ended too early.
+pub fn Reader.finish(reader: Reader) -> Message fails { Error } {
+    if reader.done { return reader.message.clone() }
+    fail .Network { why: "the stream ended before the message did" }
+}
+
+priv fn Reader.take(mut reader: Reader, json: str) -> Event fails { Error, std.json.Bad } {
+    let from = std.json.Cursor.new(std.bytes.of_str(json))
+    let kind = from.field("type")?.as_str()?
+    if !reader.started && kind is "content_block_start" | "content_block_delta" | "content_block_stop" | "message_delta" | "message_stop" {
+        fail .Garbled { why: "`$kind` came before `message_start`" }
+    }
+    match kind {
+        "message_start" => {
+            reader.message = message_at(from.field("message")?, reader.request_id)?
+            reader.started = true
+        },
+        "content_block_start" => {
+            let index = from.field("index")?.as_u64()?
+            reader.open.push(Growing { index, start: raw_json(from.field("content_block")?)? })
+        },
+        "content_block_delta" => {
+            let index = from.field("index")?.as_u64()?
+            return reader.grow(index, from.field("delta")?, json)?
+        },
+        "content_block_stop" => {
+            let index = from.field("index")?.as_u64()?
+            let at = find_open(reader.open, index)?
+            if from.bool_or("incomplete", false)? {
+                // The API leaves such a block out of the message.
+                reader.message.dropped.push(unfinished(reader.open[at])?)
+                let _ = reader.open.try_remove(at)
+                return .Other { json: json.clone() }
+            }
+            let (received, dropped) = finished(reader.open[at])?
+            let _ = reader.open.try_remove(at)
+            reader.closed.push((index, received.clone()))
+            if dropped is .Some(input) { reader.message.dropped.push(input.clone()) }
+            return .Block { received }
+        },
+        "message_delta" => {
+            let delta = from.field("delta")?
+            if delta.opt_str("stop_reason")? is .Some(reason) { reader.message.stop_reason = .Some(stop_reason(reason)) }
+            if opt_raw(delta, "stop_details")? is .Some(details) { reader.message.stop_details = .Some(details) }
+            if container_id(delta)? is .Some(id) { reader.message.container = .Some(id) }
+            if from.opt_field("usage")? is .Some(usage) { take_counts(mut reader.message.usage, usage)? }
+        },
+        "message_stop" => {
+            // A tool call can stay open to the end, and must not be run then. Text is of use without its
+            // end; a call without all its input or thinking without its signature can't be sent back.
+            for block in reader.open {
+                let (received, _) = finished(block)?
+                if received.block is .Text { .. } {
+                    reader.closed.push((block.index, received.clone()))
+                } else { reader.message.dropped.push(unfinished(block)?) }
+            }
+            reader.open.clear()
+            reader.closed.sort_by { a, b => a.0.cmp(b.0) }
+            for (_, received) in reader.closed { reader.message.content.push(received.clone()) }
+            reader.done = true
+        },
+        "error" => {
+            let failure = failure_at(.None, from)?
+            if reader.request_id is .Some(id) { failure.request_id = .Some(id.clone()) }
+            fail .Api { failure }
+        },
+        _ => (),
+    }
+    .Other { json: json.clone() }
+}
+
+/// Adds a delta to its block.
+priv fn Reader.grow(mut reader: Reader, index: u64, delta: std.json.Cursor, json: str) -> Event fails { Error, std.json.Bad } {
+    let at = find_open(reader.open, index)?
+    match delta.field("type")?.as_str()? {
+        "text_delta" => {
+            let text = delta.field("text")?.as_str()?
+            reader.open[at].text = .Some("${reader.open[at].text ?? ""}$text")
+            return .Text { text }
+        },
+        "thinking_delta" => {
+            let thinking = delta.field("thinking")?.as_str()?
+            reader.open[at].thinking = .Some("${reader.open[at].thinking ?? ""}$thinking")
+            return .Thinking { thinking }
+        },
+        "signature_delta" => {
+            let signature = delta.field("signature")?.as_str()?
+            reader.open[at].signature = .Some("${reader.open[at].signature ?? ""}$signature")
+        },
+        "citations_delta" => reader.open[at].citations.push(raw_json(delta.field("citation")?)?),
+        "input_json_delta" => reader.open[at].input.push(delta.field("partial_json")?.as_str()?),
+        // Nobody knows where it belongs, so the message says that something is missing.
+        _ => reader.message.dropped.push(json.clone()),
+    }
+    .Other { json: json.clone() }
+}
+
+priv fn find_open(open: Vec<Growing>, index: u64) -> u64 fails { Error } {
+    let .Some(at) = open.find_index { block => block.index == index } else {
+        fail .Garbled { why: "a piece belongs to block $index, which is not open" }
+    }
+    at
+}
+
+/// The whole block, and the tool input if it could not be part of it.
+///
+/// The JSON of the start stays as it is, but for the fields that got deltas.
+priv fn finished(block: Growing) -> (Received, Option<str>) fails { std.json.Bad } {
+    let start = std.json.Cursor.new(std.bytes.of_str(block.start))
+    let changes: Vec<(str, str)> = []
+    for (name, more) in [("text", block.text.clone()), ("thinking", block.thinking.clone()), ("signature", block.signature.clone())] {
+        if more is .Some(text) { changes.push((name.clone(), std.json.encode("${start.str_or(name, "")?}$text"))) }
+    }
+    if !block.citations.is_empty() {
+        let all: Vec<str> = []
+        if start.opt_field("citations")? is .Some(before) {
+            let list = before
+            while list.next_elem()? is .Some(citation) { all.push(raw_json(citation)?) }
+        }
+        for citation in block.citations { all.push(citation.clone()) }
+        changes.push(("citations", "[${std.text.join(all, ",")}]"))
+    }
+    // A call without input streams no pieces, or an empty one. Then the `{}` of the start is right.
+    let has_input = !block.input.trim().is_empty()
+    let fits = is_object(block.input)
+    if has_input && fits { changes.push(("input", block.input.clone())) }
+    let received = read_block(std.json.Cursor.new(std.bytes.of_str(with_fields(start, changes)?)))?
+    if !has_input || fits { return (received, .None) }
+    // Cut off by `max_tokens`. `raw` must stay valid JSON, but whoever runs the tool has to see that the
+    // input is broken, and not an empty one.
+    if received.block is .ToolUse { id, name, .. } {
+        received.block = .ToolUse { id: id.clone(), name: name.clone(), input: block.input.clone() }
+    }
+    (received, .Some(block.input.clone()))
+}
+
+/// What there is of a block that never ended, as JSON. Its `input` is text, since it may be cut off.
+priv fn unfinished(block: Growing) -> str fails { std.json.Bad } {
+    let (received, _) = finished(block)?
+    if block.input.is_empty() { return received.raw }
+    let changes: Vec<(str, str)> = [("input", std.json.encode(block.input))]
+    with_fields(std.json.Cursor.new(std.bytes.of_str(received.raw)), changes)?
+}
+
+priv fn is_object(json: str) -> bool {
+    if !json.trim().starts_with("{") { return false }
+    try { let _ = std.json.format_pretty(json)?
+        true } catch { std.json.Bad { .. } => false }
+}
+
+/// The object at `from` with some fields replaced, or added at the end. The other bytes stay as they are.
+priv fn with_fields(from: std.json.Cursor, changes: Vec<(str, str)>) -> str fails { std.json.Bad } {
+    let fields: Vec<str> = []
+    let left = changes.clone()
+    let at = from
+    while at.next_field()? is .Some(field) {
+        let key = std.text.from_utf8_lossy(field.key_raw)
+        let value = raw_json(field.value)?
+        if left.find_index({ change => change.0 == key }) is .Some(i) && left.try_remove(i) is .Some(change) { value = change.1.clone() }
+        fields.push("\"$key\":$value")
+    }
+    for (key, value) in left { fields.push("\"$key\":$value") }
+    "{${std.text.join(fields, ",")}}"
+}

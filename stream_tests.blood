@@ -1,0 +1,290 @@
+namespace kvasir
+
+// From the tests of rust-claude-sdk, with a delta in the middle of a character's escape and odd spacing.
+priv const START: str = r#"{"type":"message_start","message":{"id":"msg_s","type":"message","role":"assistant","model":"claude-opus-5-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":50,"output_tokens":1,"cache_read_input_tokens":40}}}"#
+priv const STOP: str = r#"{"type":"message_stop"}"#
+
+priv fn events() -> Vec<str> {
+    [
+        START,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Hm\n"}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"c2ln+/="}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"ping"}"#,
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"","new_field":{"a": 1}}}"#,
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"În 30 "}}"#,
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"de \"zile\" 🌧"}}"#,
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"citations_delta","citation":{"type":"char_location","cited_text":"x"}}}"#,
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"citations_delta","citation":{"type":"brand_new"}}}"#,
+        r#"{"type":"content_block_stop","index":1}"#,
+        r#"{"type":"something_new","detail":1}"#,
+        r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"cui","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"cui\": \"RO1"}}"#,
+        r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"8547290\"}"}}"#,
+        r#"{"type":"content_block_stop","index":2}"#,
+        r#"{"type":"content_block_start","index":3,"content_block":{"type":"web_search_tool_result","content":[ {"url":"x"} ]}}"#,
+        r#"{"type":"content_block_stop","index":3}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":77}}"#,
+        STOP,
+    ]
+}
+
+priv fn sse(events: Vec<str>) -> str {
+    let out = ": a comment\n\n"
+    for event in events { out.push("event: x\ndata: $event\n\n") }
+    out
+}
+
+/// A block of a tool, with these pieces of input, in an otherwise empty message.
+priv fn tool_call(pieces: Vec<str>) -> Vec<str> {
+    let all = [START, r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"n","input":{}}}"#]
+    for piece in pieces {
+        all.push("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(piece)}}}")
+    }
+    all.push(r#"{"type":"content_block_stop","index":0}"#)
+    all.push(STOP.clone())
+    all
+}
+
+priv fn take_all(mut reader: Reader, mut seen: Vec<Event>) fails { Error } {
+    while reader.next()? is .Some(event) { seen.push(event) }
+}
+
+priv fn read(parts: Vec<str>) -> (Message, Vec<Event>) fails { Error } {
+    let reader = Reader.new(.Some("req_1"))
+    let seen: Vec<Event> = []
+    for part in parts {
+        reader.push(std.bytes.of_str(part))
+        take_all(mut reader, mut seen)?
+    }
+    (reader.finish()?, seen)
+}
+
+test "a stream becomes the message that `create` would have returned" {
+    let (message, _) = read([sse(events())])?
+    let whole = r#"{"id":"msg_s","type":"message","role":"assistant","model":"claude-opus-5-6","content":[{"type":"thinking","thinking":"Hm\n","signature":"c2ln+/="},{"type":"text","text":"În 30 de \"zile\" 🌧","new_field":{"a": 1},"citations":[{"type":"char_location","cited_text":"x"},{"type":"brand_new"}]},{"type":"tool_use","id":"toolu_1","name":"cui","input":{"cui": "RO18547290"}},{"type":"web_search_tool_result","content":[ {"url":"x"} ]}],"stop_reason":"tool_use","usage":{"input_tokens":50,"output_tokens":77,"cache_read_input_tokens":40}}"#
+    assert message == read_message(whole, .Some("req_1"))?
+}
+
+test "events come in order, and none is hidden" {
+    let (_, seen) = read([sse(events())])?
+    assert seen.len() == events().len()
+    assert seen[0] == Event.Other { json: START }
+    assert seen[2] == Event.Thinking { thinking: "Hm\n" }
+    assert seen[7] == Event.Text { text: "În 30 " }
+    assert seen[12] == Event.Other { json: r#"{"type":"something_new","detail":1}"# }
+    let .Block { received } = seen[16] else { return assert false }
+    assert received.block == Block.ToolUse { id: "toolu_1", name: "cui", input: r#"{"cui": "RO18547290"}"# }
+}
+
+test "the bytes may be cut anywhere" {
+    let bytes = std.bytes.of_str(sse(events()))
+    let (whole, all) = read([sse(events())])?
+    for cut in 0..bytes.len() + 1 {
+        let reader = Reader.new(.Some("req_1"))
+        let seen: Vec<Event> = []
+        reader.push(bytes[0..cut])
+        take_all(mut reader, mut seen)?
+        reader.push(bytes[cut..bytes.len()])
+        take_all(mut reader, mut seen)?
+        assert reader.finish()? == whole
+        assert seen == all
+    }
+    let reader = Reader.new(.Some("req_1"))
+    let seen: Vec<Event> = []
+    for i in 0..bytes.len() {
+        reader.push(bytes[i..i + 1])
+        take_all(mut reader, mut seen)?
+    }
+    assert reader.finish()? == whole
+    assert seen == all
+}
+
+test "a stream that stops early is an error, wherever it stops" {
+    let bytes = std.bytes.of_str(sse(events()))
+    // The last byte is the empty line that ends `message_stop`.
+    for cut in 0..bytes.len() {
+        let reader = Reader.new(.None)
+        let seen: Vec<Event> = []
+        reader.push(bytes[0..cut])
+        take_all(mut reader, mut seen)?
+        let result = try reader.finish()
+        assert result is .Err(.Network { .. })
+    }
+}
+
+test "tool input may be missing, and is never invented" {
+    let cases: Vec<Vec<str>> = [[], [""], [" "]]
+    for pieces in cases {
+        let (message, _) = read([sse(tool_call(pieces))])?
+        assert message.content[0].block == Block.ToolUse { id: "t", name: "n", input: "{}" }
+        assert message.dropped.is_empty()
+    }
+    for cut in ["{\"city\": \"Si", "[1]", "{} {}"] {
+        let (message, _) = read([sse(tool_call([cut.clone()]))])?
+        assert message.content[0].block == Block.ToolUse { id: "t", name: "n", input: cut.clone() }
+        // What goes back is still valid JSON.
+        assert message.content[0].raw == r#"{"type":"tool_use","id":"t","name":"n","input":{}}"#
+        assert message.dropped == [cut.clone()]
+    }
+}
+
+test "a tool call that never ended is not one to run" {
+    let call = r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t","name":"n","input":{}}}"#
+    let input = r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"a\":1}"}}"#
+    let text = [
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}"#,
+    ]
+    for end in [STOP.clone(), "{\"type\":\"content_block_stop\",\"index\":1,\"incomplete\":true}\n\ndata: $STOP"] {
+        let (message, seen) = read([sse([START.clone(), text[0].clone(), text[1].clone(), call.clone(), input.clone(), end.clone()])])?
+        assert message.content.len() == 1
+        assert message.text() == "Hi"
+        assert message.dropped == [r#"{"type":"tool_use","id":"t","name":"n","input":"{\"a\":1}"}"#]
+        for event in seen { assert !(event is .Block { .. }) }
+    }
+}
+
+test "a delta nobody knows is kept, and the message says so" {
+    let delta = r#"{"type":"content_block_delta","index":0,"delta":{"type":"brand_new_delta","x":1}}"#
+    let all = tool_call([])
+    let (message, seen) = read([sse([all[0].clone(), all[1].clone(), delta.clone(), all[2].clone(), all[3].clone()])])?
+    assert message.dropped == [delta.clone()]
+    assert seen[2] == Event.Other { json: delta }
+}
+
+test "blocks may arrive at the same time" {
+    let (message, _) = read([sse([
+        START,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"a"}}"#,
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"c"}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"b"}}"#,
+        r#"{"type":"content_block_stop","index":1}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        STOP,
+    ])])?
+    assert message.text() == "abc"
+}
+
+test "an error in the stream comes after the events before it" {
+    let reader = Reader.new(.Some("req_1"))
+    reader.push(std.bytes.of_str(sse([START, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#])))
+    assert reader.next()? is .Some(.Other { .. })
+    let result = try reader.next()
+    let .Err(error) = result else { return assert false }
+    assert error == Error.Api { failure: Failure { status: .None, kind: "overloaded_error", message: "Overloaded", request_id: .Some("req_1") } }
+    assert error.is_temporary()
+}
+
+test "events with the wrong shape are garbled, never a trap" {
+    for bad in [
+        "", "{}", "[]", "nonsense", r#"{"type":1}"#, r#"{"type":"message_start"}"#,
+        r#"{"type":"content_block_stop","index":0}"#, r#"{"type":"content_block_stop"}"#,
+        r#"{"type":"content_block_delta","index":7,"delta":{"type":"text_delta","text":"x"}}"#,
+    ] {
+        let result = try read([sse([START, bad.clone()])])
+        let first = try read([sse([bad.clone(), START])])
+        assert result is .Err(.Garbled { .. })
+        assert first is .Err(.Garbled { .. })
+    }
+    // A block that isn't an object is noticed when it ends.
+    let result = try read([sse([START, r#"{"type":"content_block_start","index":0,"content_block":[]}"#, r#"{"type":"content_block_stop","index":0}"#])])
+    assert result is .Err(.Garbled { .. })
+}
+
+// Over the client, with the script of retry_tests.blood.
+
+priv struct Streamed { result: Result<Message, Error>, texts: Vec<str>, sent: u64, ms: u64, left_open: u64, timeout: http.ClientTimeout, asked: bool }
+
+priv fn play_stream(move steps: Vec<Step>, deadline_ms: Option<u64>) -> Streamed {
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(100)), std.sys.Clock.Test, Script(move steps) } {
+        let request = Request.new("m", 1)
+        request.user("Hi")
+        let deadline = match deadline_ms { .Some(ms) => Deadline.within(ms), .None => Deadline.none() }
+        let texts: Vec<str> = []
+        let result = try Claude.new("test-key").stream_by(request, deadline) { event => if event is .Text { text } { texts.push(text.clone()) } }
+        let sent = http.ClientStubCtrl.requests()
+        Streamed {
+            result, texts, sent: sent.len(), ms: std.sys.Clock.Test.reading() / 1_000_000, left_open: http.ClientStubCtrl.open_body_count(),
+            timeout: if sent.is_empty() { http.ClientTimeout.default() } else { sent[0].timeout },
+            asked: !sent.is_empty() && sent[0].body is .Json { data } && data.ends_with(",\"stream\":true}"),
+        }
+    }
+}
+
+priv fn stream_of(events: Vec<str>) -> Step {
+    let headers = http.ClientHeaders.new()
+    headers.set("request-id", "req_h") ?? ()
+    Step { reply: .Ok { status: 200, headers, body: std.bytes.of_str(sse(events)) } }
+}
+
+test "a stream over the client gives the events and the message" {
+    let got = play_stream([stream_of(events())], .None)
+    let .Ok(message) = got.result else { return assert false }
+    assert message.text() == "În 30 de \"zile\" 🌧"
+    assert message.request_id == .Some("req_h")
+    assert got.texts == ["În 30 ", "de \"zile\" 🌧"]
+    assert got.left_open == 0
+    assert got.asked
+    // Claude may write for as long as it likes, but not be silent for as long as it likes.
+    assert got.timeout.total_ms == 0
+    assert got.timeout.idle_ms == 600_000
+}
+
+test "opening a stream is retried, and the server's error is read" {
+    let got = play_stream([status(529, [("retry-after", "2")]), broken(.Transport { detail: "reset" }), stream_of(events())], .None)
+    assert got.result.is_ok()
+    assert got.sent == 3
+    assert got.ms == 3_000
+    let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"No"},"request_id":"req_9"}"#
+    let refused = play_stream([Step { reply: .Ok { status: 400, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) } }], .None)
+    assert refused.result == .Err(.Api { failure: Failure { status: .Some(400), kind: "invalid_request_error", message: "No", request_id: .Some("req_9") } })
+    assert refused.sent == 1
+    assert refused.left_open == 0
+}
+
+test "an open stream is never retried, and the pieces before the error arrive" {
+    let half = events()
+    half.truncate(8)
+    let error = half.clone()
+    error.push(r#"{"type":"error","error":{"type":"overloaded_error","message":"x"}}"#)
+    let broken_off = Step { reply: .BodyErr { prefix: std.bytes.of_str(sse(half)), kind: .Transport { detail: "reset" } } }
+    let steps = [stream_of(half), stream_of(error), broken_off]
+    for step in move steps {
+        let got = play_stream([step, stream_of(events())], .None)
+        let .Err(why) = got.result else { return assert false }
+        assert why.is_temporary()
+        assert got.texts == ["În 30 "]
+        assert got.sent == 1
+        assert got.left_open == 0
+    }
+}
+
+test "the deadline ends a stream while Claude is still writing" {
+    let got = play_stream([Step { chunk_ms: 1_000, ..stream_of(events()) }], .Some(3_500))
+    assert got.result == .Err(.TimedOut)
+    assert got.ms == 4_000
+    assert got.timeout.total_ms == 3_500
+    assert got.left_open == 0
+}
+
+@derive(Copy, Eq, Show) priv enum Stop { Enough }
+
+test "the caller can stop a stream by failing" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([stream_of(events())]) } {
+        let request = Request.new("m", 1)
+        let stopped = try { let _ = Claude.new("k").stream(request) { event => if event is .Text { .. } { fail Stop.Enough } }?
+            false } catch { Stop.Enough => true, _ => ? }
+        assert stopped
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "the reason of a refusal and the container come at the end of a stream" {
+    let (message, _) = read([sse([START, r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"category":"bio"},"container":{"id":"c9"}},"usage":{}}"#, STOP])])?
+    assert message.is_refusal()
+    assert message.stop_details == .Some(r#"{"category":"bio"}"#)
+    assert message.container == .Some("c9")
+}

@@ -1,0 +1,202 @@
+namespace kvasir
+
+@derive(std.Json, Copy, Eq, Show, Schema)
+priv enum Unit { Celsius, @std.Json(rename: "fahrenheit") Fahrenheit }
+
+/// A place on earth
+@derive(std.Json, Eq, Show, Schema)
+priv struct Spot { name: str, @std.Json(rename: "lat") latitude: f64 }
+
+@derive(std.Json, Eq, Show, Tools)
+priv enum Skill {
+    /// Today's weather
+    /// for a "city"
+    @std.Json(rename: "weather") Weather {
+        /// Such as Sibiu
+        city: str
+        days: Option<u32>
+        unit: Unit = .Celsius
+        spots: Vec<Spot>
+        /// Where you are
+        here: Option<Spot>
+    }
+    /// The time now
+    clock
+}
+
+test "tools and their schemas come from an enum" {
+    let tools = tools_of<Skill>()
+    assert tools.len() == 2
+    assert tools[0].name == "weather"
+    assert tools[0].description == "Today's weather\nfor a \"city\""
+    let spot = r#""properties":{"name":{"type":"string"},"lat":{"type":"number"}},"required":["name","lat"],"additionalProperties":false"#
+    assert tools[0].input_schema == "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Such as Sibiu\"},\"days\":{\"type\":\"integer\"},\"unit\":{\"type\":\"string\",\"enum\":[\"Celsius\",\"fahrenheit\"]},\"spots\":{\"type\":\"array\",\"items\":{\"type\":\"object\",$spot,\"description\":\"A place on earth\"}},\"here\":{\"type\":\"object\",$spot,\"description\":\"Where you are\"}},\"required\":[\"city\",\"spots\"],\"additionalProperties\":false}"
+    assert tools[1] == Tool { name: "clock", description: "The time now", input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"# }
+}
+
+test "a call becomes a tool, or an error that Claude can read" {
+    let ran: Vec<Skill> = []
+    for (name, input, says) in [
+        ("weather", r#"{"city":"Sibiu","spots":[],"new":1}"#, "ok"),
+        ("clock", "{}", "ok"),
+        ("Weather", "{}", "there is no tool with this name"),
+        ("weather", "{}", "city"),
+        ("weather", r#"{"city":3,"spots":[]}"#, "city"),
+        ("weather", r#"{"city":"Si"#, "the input doesn't fit"),
+        ("clock", r#"{}},{"clock":{}"#, "the input doesn't fit"),
+        ("clock", "", "the input doesn't fit"),
+    ] {
+        let output = Call { id: "t", name: name.clone(), input: input.clone() }.answer<Skill> { skill =>
+            ran.push(skill.clone())
+            Output.text("ok")
+        }
+        assert output.content.contains(says)
+        assert output.is_error == (says != "ok")
+    }
+    assert ran == [Skill.Weather { city: "Sibiu", days: .None, unit: .Celsius, spots: [], here: .None }, Skill.clock]
+}
+
+// The loop, with the script of retry_tests.blood.
+
+priv const TWO_CALLS: str = r#"{"type":"thinking","thinking":"","signature":"s"},{"type":"tool_use","id":"t1","name":"a","input":{"n": 1}},{"type":"tool_use","id":"t2","name":"b","input":{}}"#
+priv const TEXT: str = r#"{"type":"text","text":"Done."}"#
+
+priv fn answer(stop: str, content: str) -> Step {
+    let body = "{\"id\":\"m\",\"model\":\"m\",\"content\":[$content],\"stop_reason\":\"$stop\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_input_tokens\":2}}"
+    Step { reply: .Ok { status: 200, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) } }
+}
+
+priv fn greeting() -> Request {
+    let request = Request.new("m", 1)
+    request.user("Hi")
+    request
+}
+
+priv fn result(id: str, content: str, is_error: bool) -> Part {
+    .ToolResult { id: id.clone(), content: content.clone(), is_error }
+}
+
+test "the loop runs every call, sends the results together and resumes a paused turn" {
+    let search = r#"{"type":"server_tool_use","id":"s","name":"web_search","input":{}}"#
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([answer("tool_use", TWO_CALLS), answer("pause_turn", search), answer("end_turn", TEXT)]) } {
+        let request = greeting()
+        let seen: Vec<Call> = []
+        let run = Claude.new("k").run_tools(mut request) { call =>
+            seen.push(call.clone())
+            if call.name == "a" { Output.text("fine") } else { Output.error("broken") }
+        }?
+        assert seen == [Call { id: "t1", name: "a", input: r#"{"n": 1}"# }, Call { id: "t2", name: "b", input: "{}" }]
+        assert run.is_finished()
+        assert run.requests == 3
+        assert run.message.text() == "Done."
+        assert run.usage == Usage { input_tokens: 30, output_tokens: 15, cache_read_input_tokens: .Some(6) }
+        assert request.turns.len() == 5
+        assert request.turns[2] == Turn.User { parts: [result("t1", "fine", false), result("t2", "broken", true)] }
+        // Nothing comes between a paused turn and what follows.
+        assert request.turns[3] == Turn.Assistant { raw: [search.clone()] }
+        assert request.turns[4] == Turn.Assistant { raw: [TEXT] }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[1].body is .Json { data } && data.contains("{\"role\":\"assistant\",\"content\":[$TWO_CALLS]}")
+        assert sent[2].body is .Json { data } && data.ends_with("{\"role\":\"assistant\",\"content\":[$search]}]}")
+    }
+}
+
+test "calls run only if the answer stopped for them, and are answered in any case" {
+    for stop in ["max_tokens", "refusal", "end_turn", "schema_enforcement_failed"] {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([answer(stop, TWO_CALLS)]) } {
+            let request = greeting()
+            let ran = false
+            let run = Claude.new("k").run_tools(mut request) { _ =>
+                ran = true
+                Output.text("")
+            }?
+            assert !ran
+            assert run.is_finished()
+            assert request.calls().is_empty()
+            let .User { parts } = request.turns[2] else { return assert false }
+            assert parts.len() == 2
+            for part in parts { assert part is .ToolResult { is_error: true, .. } }
+        }
+    }
+}
+
+test "`max_requests` stops before the tools run, and the next run carries on" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([answer("tool_use", TWO_CALLS), answer("end_turn", TEXT)]) } {
+        let request = greeting()
+        let ran: Vec<str> = []
+        let first = Claude.new("k").run_tools_by(mut request, Limits { max_requests: 1 }) { call =>
+            ran.push(call.id.clone())
+            Output.text("x")
+        }?
+        assert !first.is_finished()
+        assert ran.is_empty()
+        assert request.calls().len() == 2
+        let second = Claude.new("k").run_tools(mut request) { call =>
+            ran.push(call.id.clone())
+            Output.text("x")
+        }?
+        assert second.is_finished()
+        assert second.requests == 1
+        assert ran == ["t1", "t2"]
+    }
+}
+
+test "after a handler fails, no call runs twice, also with a new question in between" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([answer("tool_use", TWO_CALLS), answer("end_turn", TEXT)]) } {
+        let request = greeting()
+        let failed: Option<Run> = try Claude.new("k").run_tools(mut request) { call =>
+            if call.id == "t2" { fail Stop.Enough }
+            Output.text("one")
+        }
+        assert failed is .None
+        assert request.turns[2] == Turn.User { parts: [result("t1", "one", false)] }
+        request.user("Never mind")
+        let ran: Vec<str> = []
+        let run = Claude.new("k").run_tools(mut request) { call =>
+            ran.push(call.id.clone())
+            Output.text("two")
+        }?
+        assert run.is_finished()
+        assert ran == ["t2"]
+        assert request.turns[2] == Turn.User { parts: [result("t1", "one", false), result("t2", "two", false)] }
+    }
+    // A question right after the calls: the results still come first.
+    let request = greeting()
+    request.turns.push(.Assistant { raw: [r#"{"type":"tool_use","id":"t1","name":"a","input":{}}"#, r#"{"type":"tool_use","id":"t2","name":"a","input":{}}"#] })
+    request.user("Well?")
+    request.decline_calls()
+    let .User { parts } = request.turns[2] else { return assert false }
+    assert parts.len() == 3
+    assert parts[0] is .ToolResult { id: "t1", .. }
+    assert parts[1] is .ToolResult { id: "t2", .. }
+    assert parts[2] == Part.Text { text: "Well?" }
+}
+
+test "an error in the middle leaves a request that can go again, and the deadline is for the whole loop" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, Script([answer("tool_use", TWO_CALLS), answer("end_turn", TEXT)]) } {
+        let request = greeting()
+        let limits = Limits { deadline: Deadline.within(1_000) }
+        let result = try Claude.new("k").run_tools_by(mut request, limits) { _ =>
+            std.sys.Clock.sleep(std.time.millis(600))
+            Output.text("slow")
+        }
+        assert result == .Err(.TimedOut)
+        assert http.ClientStubCtrl.request_count() == 1
+        assert request.turns.len() == 3
+        let ran = false
+        let run = Claude.new("k").run_tools(mut request) { _ =>
+            ran = true
+            Output.text("")
+        }?
+        assert run.is_finished()
+        assert !ran
+    }
+}
+
+test "a result can be more than text, and counts as a result" {
+    let request = greeting()
+    request.turns.push(.Assistant { raw: [r#"{"type":"tool_use","id":"t1","name":"a","input":{}}"#] })
+    request.run_calls { _ => Output.parts([.Image { source: .File { id: "f" } }]) }
+    assert request.turns[2] == Turn.User { parts: [.ToolResultParts { id: "t1", parts: [.Image { source: .File { id: "f" } }], is_error: false }] }
+    assert request.calls().is_empty()
+}
