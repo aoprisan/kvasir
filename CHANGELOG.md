@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- For Blood 0.0.26. The library is the same.
+
 ## 0.1.0, 2026-12-26
 
 The first version, for Blood 0.0.23 and version 2026-10-21 of the Claude API.

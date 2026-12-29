@@ -121,7 +121,7 @@ For one interface over several providers, see [type-o](https://github.com/oorest
 ```blood
 Package {
     name: "app"
-    toolchain: "0.0.25"
+    toolchain: "0.0.26"
     deps: [
         Dep { name: "kvasir", source: .Git { url: "https://github.com/aoprisan/kvasir.git", tag: "v0.1.0" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
