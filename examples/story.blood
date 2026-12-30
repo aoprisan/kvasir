@@ -9,7 +9,7 @@ pub fn main() -> u8 {
         let local = (std.sys.Env.var("ANTHROPIC_BASE_URL") ?? "").starts_with("http://127.0.0.1:")
         // `http.ClientFetch` would wait for the whole answer. This one passes on what has arrived.
         let config = http.ClientReactorConfig { allow_http: local, allow_private_ips: local }
-        provide { http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(config) } {
+        provide { http.DnsLookup, tls.Unaudited, std.tasks.PoolTasks, http.Client.Reactor(config) } {
             try {
                 tell(text)?
                 0

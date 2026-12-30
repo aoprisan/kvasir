@@ -15,7 +15,7 @@ pub fn main() -> u8 {
         // Plain HTTP only to this machine, for tools/fake_claude.py.
         let local = (std.sys.Env.var("ANTHROPIC_BASE_URL") ?? "").starts_with("http://127.0.0.1:")
         let config = http.ClientReactorConfig { allow_http: local, allow_private_ips: local }
-        provide { http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(config) } {
+        provide { http.DnsLookup, tls.Unaudited, std.tasks.PoolTasks, http.Client.Reactor(config) } {
             try {
                 read_reviews()?
                 0

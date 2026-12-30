@@ -6,8 +6,8 @@ default: ci
 
 # Install the pinned compiler, and fetch the packages of a new clone
 setup:
-    curl -fsSLo /tmp/blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.sh
-    sh /tmp/blood-install.sh --version 0.0.26
+    curl -fsSLo /tmp/blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.27/tools/install/install.sh
+    sh /tmp/blood-install.sh --version 0.0.27
     blood pkg fetch
 
 check:

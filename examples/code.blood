@@ -11,7 +11,7 @@ pub fn main() -> u8 {
         // Plain HTTP only to this machine, for tools/fake_claude.py.
         let local = (std.sys.Env.var("ANTHROPIC_BASE_URL") ?? "").starts_with("http://127.0.0.1:")
         let config = http.ClientFetchConfig { allow_http: local, allow_private_ips: local }
-        provide { http.DnsLookup, http.ClientFetch(config) } {
+        provide { http.DnsLookup, tls.Unaudited, http.ClientFetch(config) } {
             try {
                 work(text)?
                 0

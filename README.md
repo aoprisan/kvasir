@@ -121,18 +121,20 @@ For one interface over several providers, see [type-o](https://github.com/oorest
 ```blood
 Package {
     name: "app"
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     deps: [
         Dep { name: "kvasir", source: .Git { url: "https://github.com/aoprisan/kvasir.git", tag: "v0.1.0" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     grants: [
-        Grant { via: ["kvasir", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["kvasir", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["kvasir", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["kvasir", "http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["kvasir", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```
+
+Since 0.0.27 you choose the TLS: provide `tls.Unaudited`, Blood's own, next to `http.ClientFetch` or `http.Client.Live`, as in [`examples/`](examples).
 
 ## Work on it
 
