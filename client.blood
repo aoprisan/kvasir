@@ -236,7 +236,7 @@ priv fn Claude.request(claude: Claude, ask: Ask, total: Option<std.time.Duration
             .with_timeout(timeout)
             .with_header("x-api-key", claude.key.expose())?
             .with_header("anthropic-version", claude.api_version)?
-            .with_header("User-Agent", "kvasir/0.1.0")?
+            .with_header("User-Agent", "kvasir/0.2.0")?
         req.body = ask.body.clone()
         if !ask.content_type.is_empty() { req = req.with_header("Content-Type", ask.content_type)? }
         let betas = claude.betas.clone()

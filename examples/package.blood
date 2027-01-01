@@ -1,6 +1,6 @@
 Package {
     name: "kvasir-examples"
-    version: "0.1.0"
+    version: "0.2.0"
     deps: [
         Dep { name: "kvasir", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
