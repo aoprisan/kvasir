@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0, 2027-01-01
 
 - For Blood 0.0.30. The library is the same, but your program now has to provide a `tls.Tls` layer, such as `tls.Unaudited`, next to its `http` layer. It needs `tls` in `deps` for that, and no longer in `grants`.
 
