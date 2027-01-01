@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- For Blood 0.0.28. The library is the same, but your program now has to provide a `tls.Tls` layer, such as `tls.Unaudited`, next to its `http` layer. It needs `tls` in `deps` for that, and no longer in `grants`.
+- For Blood 0.0.30. The library is the same, but your program now has to provide a `tls.Tls` layer, such as `tls.Unaudited`, next to its `http` layer. It needs `tls` in `deps` for that, and no longer in `grants`.
 
 ## 0.1.0, 2026-12-26
 
